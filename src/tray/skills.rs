@@ -6,6 +6,7 @@
 
 use crate::{
     activity_log::{ActivityLog, Entry},
+    reply_speech,
     shell::{NAME_LIMIT, Presenter, Preview, brief, intent},
     skills_confirm::ask_through,
     voice::{Finished, UpdateKind},
@@ -112,10 +113,18 @@ pub(super) fn menu_choice(id: usize, names: &[String]) -> Option<MenuChoice> {
     })
 }
 
-/// Ask, then delete a saved task. Returns what to tell the person.
-pub(super) fn delete_asking(owner: Option<HWND>, name: &str) -> SkillReply {
+/// Ask, then delete a saved task. Returns what to tell the person. `say` speaks the
+/// question as its box opens.
+pub(super) fn delete_asking(
+    owner: Option<HWND>,
+    name: &str,
+    say: &mut dyn FnMut(&'static str),
+) -> SkillReply {
     let question = format!("Delete the saved task \"{name}\"? This cannot be undone.");
-    if !ask_yes_no(owner, &question, w!("Howl · Delete saved task")) {
+    let delete = reply_speech::ask_aloud(say, reply_speech::DELETE_TASK_QUESTION, || {
+        ask_yes_no(owner, &question, w!("Howl · Delete saved task"))
+    });
+    if !delete {
         return SkillReply {
             message: format!("Kept \"{name}\"."),
             wolf: WolfState::NotConfirmed,
@@ -193,7 +202,9 @@ pub(super) fn handle(
         SkillCommand::Save(name) => session::save(&mut store, journal, &name),
         SkillCommand::List => session::list(&store),
         SkillCommand::Delete(name) => match store.task(&name) {
-            Some(task) => delete_asking(None, &task.name.clone()),
+            Some(task) => delete_asking(None, &task.name.clone(), &mut |sentence| {
+                post(UpdateKind::Say(sentence))
+            }),
             None => SkillReply {
                 message: format!("No saved task is called \"{name}\"."),
                 wolf: WolfState::Error,

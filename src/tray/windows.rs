@@ -4,6 +4,7 @@ use crate::{
     live::{self, TargetWindow},
     models_window, planner,
     push_to_talk::{DoubleTap, Event, Status},
+    reply_speech::{self, Queued, ReplyVoice},
     safety_controls::{
         CONFIRM_TIMEOUT, PAUSED_HINT, StopCheck, TaskControls,
         native::{self as safety, SafetyControls},
@@ -11,6 +12,7 @@ use crate::{
     shell::{self, ConfirmationDetail, PendingClarification},
     skills::{self as saved, MenuChoice},
     skills_confirm::SavedStepQuestion,
+    speaker,
     voice::{self, Finished, HoldMode, Job, Request, UpdateKind, Worker},
     wizard::{
         self, LaunchOptions, MicTestOutcome, PracticeState, VoiceDownloadState, WizardState,
@@ -113,6 +115,7 @@ const RUN: usize = 110;
 const STOP: usize = 111;
 const ACTIVITY_LOG: usize = 112;
 const CLEAR_LOG: usize = 113;
+const SPEAK_REPLIES: usize = 114;
 const WIZ_PRIMARY: usize = 201;
 const WIZ_SECONDARY: usize = 202;
 const WIZ_SETTINGS: usize = 203;
@@ -295,6 +298,8 @@ struct App {
     wolf: Option<WolfState>,
     /// The saved task names in the tray menu that is open.
     menu_tasks: Vec<String>,
+    /// Says each reply aloud while "Speak replies" is on.
+    replies: ReplyVoice<Queued>,
     _fonts: Fonts,
 }
 
@@ -576,6 +581,10 @@ impl App {
                 controls,
                 wolf: None,
                 menu_tasks: Vec::new(),
+                replies: ReplyVoice::new(
+                    speaker::start(),
+                    reply_speech::load_setting(reply_speech::setting_path().as_deref()),
+                ),
                 _fonts: fonts,
                 first_run_marker,
                 voice_root,
@@ -925,6 +934,7 @@ impl App {
                 }
                 UpdateKind::Confirm(question) => self.confirm_saved_step(*question),
                 UpdateKind::Ask(ask) => self.answer_step(ask),
+                UpdateKind::Say(sentence) => self.replies.reply(Some(sentence)),
                 UpdateKind::Finished(finished) => {
                     self.finish(*finished);
                     return;
@@ -951,6 +961,15 @@ impl App {
             .wolf
             .unwrap_or_else(|| wolf::finished(finished.outcome));
         self.wolf = None;
+        // The question is spoken only when its box will show.
+        let asks = finished
+            .confirmation
+            .as_ref()
+            .filter(|_| finished.target.is_some());
+        self.replies.reply(
+            reply_speech::finished(finished.outcome, finished.wolf, finished.question, asks)
+                .as_deref(),
+        );
         unsafe { set_text(self.result, &finished.detail) };
         self.hint_target = finished.bounds.map(target_rect);
         self.task_question = finished
@@ -977,6 +996,7 @@ impl App {
             let stop = self.controls.stop_check(self.active_request);
             let answer = unsafe { confirm(self.command, &target.title, &detail, &stop) };
             self.asking = false;
+            self.replies.reply(reply_speech::answered(answer));
             self.controls
                 .log
                 .record(Entry::answer(&detail, answer, CONFIRM_TIMEOUT.as_secs()));
@@ -1029,12 +1049,16 @@ impl App {
     fn answer_step(&mut self, ask: planner::Ask) {
         self.voice_hint_detail = Some("Waiting for your answer".into());
         self.render_voice_status();
+        self.replies
+            .reply(Some(&reply_speech::step_question(ask.reason)));
         let stop = self.controls.stop_check(self.active_request);
         let answer = unsafe {
             safety::confirm_timed(self.command, &ask.question, CONFIRM_TIMEOUT, &stop, || {
                 await_second_escape(&stop)
             })
         };
+        // The task's own result is said when it ends.
+        self.replies.reply(None);
         if answer == Answer::Stopped {
             self.controls.log.record(Entry::stopped_step_question());
         }
@@ -1072,6 +1096,7 @@ impl App {
                 self.abandon_request();
                 self.voice_status.update(Event::Stopped);
                 self.ended_wolf = WolfState::Stopped;
+                self.replies.reply(reply_speech::answered(Answer::Stopped));
                 let detail = "Stopped. Nothing was run.";
                 unsafe { set_text(self.result, detail) };
                 self.voice_hint_detail = Some(detail.into());
@@ -1141,6 +1166,9 @@ impl App {
         ));
         self.hint_target = None;
         self.render_voice_status();
+        self.replies.reply(Some(&reply_speech::step_question(
+            reply_speech::impact_reason(question.request.impact),
+        )));
         let stop = self.controls.stop_check(self.active_request);
         let answer = unsafe {
             self.safety.confirm_replay_step(
@@ -1154,6 +1182,8 @@ impl App {
         self.controls
             .log
             .record(question.entry(answer, CONFIRM_TIMEOUT.as_secs()));
+        // The replay's own result is said when it ends.
+        self.replies.reply(None);
         let _ = question.reply.send(answer);
         self.wolf = None;
         self.voice_hint_detail = None;
@@ -1169,7 +1199,11 @@ impl App {
                     unsafe { set_text(self.result, STILL_WORKING) };
                     return;
                 }
-                let reply = saved::delete_asking(Some(self.command), &name);
+                let owner = self.command;
+                let replies = &mut self.replies;
+                let reply = saved::delete_asking(Some(owner), &name, &mut |sentence| {
+                    replies.reply(Some(sentence))
+                });
                 if !self.begin_saved_task(None) {
                     unsafe { set_text(self.result, &reply.message) };
                     return;
@@ -1227,6 +1261,9 @@ impl App {
         self.active_request = 0;
         if self.voice_status.update(Event::Finished(None)) {
             self.ended_wolf = WolfState::Error;
+            self.replies.reply(
+                reply_speech::finished(None, Some(WolfState::Error), false, None).as_deref(),
+            );
             let detail = "Howl could not start the command. Try again.";
             unsafe { set_text(self.result, detail) };
             self.voice_hint_detail = Some(detail.into());
@@ -1336,6 +1373,12 @@ impl App {
                 AppendMenuW(menu, MF_STRING, TALK, w!("Push to talk"))?;
                 AppendMenuW(menu, MF_STRING, SETUP, w!("Setup guide && voice..."))?;
                 AppendMenuW(menu, MF_STRING, SETTINGS, w!("Models..."))?;
+                let speak_state = if self.replies.is_on() {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING
+                };
+                AppendMenuW(menu, speak_state, SPEAK_REPLIES, w!("Speak replies"))?;
                 AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
                 let stop_state = if self.voice_status.is_active() {
                     MF_STRING
@@ -1385,6 +1428,7 @@ impl App {
                 STOP => self.stop_command(),
                 ACTIVITY_LOG => self.open_activity_log(),
                 CLEAR_LOG => self.clear_activity_log(),
+                SPEAK_REPLIES => self.toggle_speak_replies(),
                 OPEN => self.open_command(),
                 SETTINGS => self.open_settings(),
                 SETUP => self.open_wizard(decode_setup_step(param)),
@@ -1429,6 +1473,24 @@ impl App {
                     Some(self.command),
                     w!("Howl could not open the activity log."),
                     w!("Howl · Activity log"),
+                    MB_OK | MB_ICONWARNING,
+                );
+            }
+        }
+    }
+
+    /// Turn "Speak replies" on or off. The change holds now even if it cannot be saved.
+    unsafe fn toggle_speak_replies(&mut self) {
+        let on = !self.replies.is_on();
+        self.replies.set_on(on);
+        let saved = reply_speech::setting_path()
+            .is_some_and(|path| reply_speech::save_setting(&path, on).is_ok());
+        if !saved {
+            unsafe {
+                MessageBoxW(
+                    Some(self.command),
+                    w!("Howl could not save this setting. It applies until Howl closes."),
+                    w!("Howl · Speak replies"),
                     MB_OK | MB_ICONWARNING,
                 );
             }

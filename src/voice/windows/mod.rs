@@ -1,4 +1,5 @@
 mod mic;
+pub mod tts;
 mod vosk;
 
 use std::{

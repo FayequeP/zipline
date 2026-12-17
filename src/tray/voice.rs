@@ -78,6 +78,8 @@ pub(super) enum UpdateKind {
     Confirm(Box<SavedStepQuestion>),
     /// A step of a multi-step task waits for the user's yes or no.
     Ask(planner::Ask),
+    /// A sentence to say aloud before a box the worker opens itself.
+    Say(&'static str),
     Finished(Box<Finished>),
 }
 

@@ -22,6 +22,9 @@ mod planner;
 mod push_to_talk;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
+mod reply_speech;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod safety_controls;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -32,6 +35,8 @@ mod skills;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod skills_confirm;
+#[cfg(windows)]
+mod speaker;
 #[cfg(any(windows, test))]
 mod target_filter;
 #[cfg(windows)]

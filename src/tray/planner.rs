@@ -3578,6 +3578,8 @@ mod tray {
     /// A question the worker waits on while the tray window shows it.
     pub struct Ask {
         pub question: String,
+        /// Howl's own fixed wording of why it asks, safe to say aloud.
+        pub reason: &'static str,
         answer: mpsc::SyncSender<Answer>,
     }
 
@@ -3597,6 +3599,7 @@ mod tray {
         let (answer, answered) = mpsc::sync_channel(1);
         if !post(Ask {
             question: question.text(),
+            reason: question.reason,
             answer,
         }) {
             return None;

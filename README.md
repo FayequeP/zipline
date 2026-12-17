@@ -30,6 +30,9 @@ voice CLI can also replay a saved multi-step skill.
   not stop anything.
 - The result is **Done** only when a change was observed; otherwise the tray
   says the command was sent but no change was confirmed.
+- The tray says each result and each question aloud in one short sentence,
+  with the voice built into Windows. **Speak replies** in the tray menu turns
+  this off.
 
 **What does not exist**
 
@@ -53,6 +56,8 @@ voice CLI can also replay a saved multi-step skill.
 - Nothing has been measured on a 4 GB PC. Howl needs no GPU, account or
   paid service, and its only download is the 54 MB voice model, but how it
   runs on low-end hardware is unknown.
+- Nobody has listened to a spoken reply on a real desktop. CI checks only that
+  the built-in voice turns a reply into audio in memory.
 - No automated test presses the shortcut, draws the overlay, opens the
   confirmation dialog, downloads the voice model or uses a physical microphone;
   CI starts the tray only after installing it. One test in `src/tray/live.rs`
@@ -102,14 +107,15 @@ cargo test --workspace --locked
 
 The three checks pass on Windows and on Linux. On Linux they cover only the
 portable code: the UI Automation reader, native actions, tray window, overlay,
-microphone, speech engine and OCR are Windows-only and are not compiled
-there, and `howl-tray` only prints that it requires Windows.
+microphone, speech engine, the voice that speaks replies and OCR are
+Windows-only and are not compiled there, and `howl-tray` only prints that it
+requires Windows.
 
 ## What CI checks
 
 | Job | Runs on | What a green result means |
 | --- | --- | --- |
-| `check` | Windows | Formatting, Clippy and the workspace tests pass. Tests marked `#[ignore]` do not run: real keyboard input, live OCR, the real speech engine and the 20 browser workflows. |
+| `check` | Windows | Formatting, Clippy and the workspace tests pass, including one that has the built-in Windows voice say a reply into memory, not to speakers, and checks the audio is not empty. Tests marked `#[ignore]` do not run: real keyboard input, live OCR, the real speech engine and the 20 browser workflows. |
 | `check-linux` | Linux | The same three commands pass for the portable code. |
 | `windows-tasks` | Windows | The live suite below passed. |
 | `voice-capture-probe` | Windows | Only that the probe ran. It reports whether a tone played on the runner reaches Howl's microphone. It is not a voice test. |
@@ -169,6 +175,18 @@ it asks first as a delete; a field whose text cannot be read asks too. Typing
 into an empty field, a save dialog's File name box, or clearing a field runs
 without asking.
 Omit the field name only when there is one editable element.
+
+Howl says a short sentence aloud when a command finishes, fails or is
+stopped, and when it needs your answer, such as "Done." or "This may send
+something. Should I click it?". It uses the voice built into Windows, on this
+PC. It never says a control's name, text you typed or asked it to type, what a
+field holds, a window's title or the model's words: a question speaks of "it",
+the control outlined on screen, and a reason points to the box ("The reason is
+on screen."). It also says the question before a saved task is deleted, without
+the task's name. You still answer every question in the box: speaking is never
+an approval. A new reply cuts off the one being spoken. Untick **Speak
+replies** in the tray menu to turn it off; Howl remembers the choice in
+`%LOCALAPPDATA%\HowlPC\speak-replies-off`.
 
 Use **Open Howl** from the notification area icon (check the hidden icons
 menu if needed) to open the voice controls, or **Quit Howl** to exit.
@@ -271,9 +289,9 @@ different features: `core::Engine` (tests and benchmarks only),
 | Planner | `src/planner/` | Turn a streamed model reply ([format](docs/planner-reply-format.md)) into a steerable queue of steps via `Task::run`: actions start before the reply ends, a step counts only on observer evidence, failures hold later steps, and trusted code decides what needs approval. The tray runs it for multi-step tasks, with the model chosen in the Models window. |
 | Skills | `src/skills/` | Saved tasks: the app and window a task runs in, control steps as role/name anchors, open/switch/key/wait-for-window steps, `{parameter}` text filled at replay, and the impact class recorded with each step. `record_task` turns an engine's journal of verified steps into a task, dropping failures and corrections; `replay_task` drives a `ReplayHost`, opening or switching to the app first, asking only for steps whose recorded or live class is not routine, and stopping at the first step it cannot find or confirm. The store reads version 1 and 2 files, writes version 1 while every task fits it, and lists, renames and deletes. The tray saves, lists, runs and deletes saved tasks ("remember this as <name>", "what have I saved", "<name>", "forget <name>", and the tray menu) in `%LOCALAPPDATA%\HowlPC\skills.txt`, replaying each control step through the shared instruction loop and asking for risky steps every time. The voice CLI still replays through the older skill path and records from tests only. |
 | Brain | `src/brain/` | Model settings, keys in Windows Credential Manager, ChatGPT sign-in and the cloud model for tray tasks via `brain::models`, which the Models window and the tray planner use. `Brain` gives the voice CLI's `--brain` one suggested action for an unmatched step; providers never dispatch actions. |
-| Voice | `src/voice/` | CPU-only push-to-talk transcription with Vosk via `VoiceInput`. |
+| Voice | `src/voice/` | CPU-only push-to-talk transcription with Vosk via `VoiceInput`, and the built-in Windows voice that turns the tray's replies into audio in memory and plays it (`voice::windows::tts`). |
 | Overlay | `src/overlay/` | Click-through target outline and cursor, and the wolf companion with its status pill at the top of the screen (draggable by the head), for progress, confirmation, and result hints via `Overlay`. |
-| Tray | `src/tray/` | Native Windows notification icon, global shortcut (hold to talk, tap to type), stop keys and Stop bar, pause when the user touches the mouse or keyboard, outline before acting, voice setup, confirmation dialog that counts no answer in 30 s, or a Stop, as no, a local text-only activity log (`%LOCALAPPDATA%\HowlPC\activity.log`, never typed text), and the Models window that chooses the model for multi-step tasks. |
+| Tray | `src/tray/` | Native Windows notification icon, global shortcut (hold to talk, tap to type), stop keys and Stop bar, pause when the user touches the mouse or keyboard, outline before acting, voice setup, confirmation dialog that counts no answer in 30 s, or a Stop, as no, a local text-only activity log (`%LOCALAPPDATA%\HowlPC\activity.log`, never typed text), replies said aloud with the built-in Windows voice that never name a control or repeat typed text (`reply_speech`, switched off with **Speak replies**), and the Models window that chooses the model for multi-step tasks. |
 | Safety | `src/safety/` | Classify send, delete, pay, permissions and installer actions from English words in the control's name (or, for a click, toggle or select on a plain OK, Yes or Continue, in its window's text; a plain No in a prompt that asks about saving counts as a delete), require confirmation, veto admin/UAC, and audit decisions via `SafetyGate`. |
 | Benchmarks | `src/bench/`, `benchmarks/` | Time in-memory task fixtures and run the Windows spoken latency and memory gates. |
 | Distribution | `packaging/` | Build and test the unsigned Windows installer; no runtime interface. |
