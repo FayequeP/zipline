@@ -47,7 +47,9 @@ operate the desktop. This scores the voice-to-verified-action pipeline on a
 simulated target. It does not cover native UI Automation, the tray app, its
 global shortcut or a physical microphone.
 
-Each of five requests has a clean and a seeded pink-noise variant. The
+Each of six requests has a clean and a seeded pink-noise variant. The
+SAPI "Open Notepad" pair is the request that may start early, so its "first
+action" and "without early" columns show what the early start saves. The
 noise gain targets +10 dB SNR over the clip using FFmpeg RMS measurements
 and both signals are scaled equally for headroom. Pink noise is controlled
 background interference, not an approximation of any particular room.

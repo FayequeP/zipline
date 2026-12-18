@@ -99,10 +99,15 @@ try {
             16000, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen,
             [System.Speech.AudioFormat.AudioChannel]::Mono
         )
-        foreach ($target in 'Save', 'Cancel') {
+        foreach ($spoken in @(
+            @{ verb = 'Click'; target = 'Save' },
+            @{ verb = 'Click'; target = 'Cancel' },
+            @{ verb = 'Open'; target = 'Notepad' }
+        )) {
+            $target = $spoken.target
             $id = "tts-$($target.ToLowerInvariant())"
             $wav = "$id.wav"
-            $reference = "Click $target"
+            $reference = "$($spoken.verb) $target"
             $tts.SetOutputToWaveFile((Join-Path $cache $wav), $audioFormat)
             $tts.Speak($reference)
             $tts.SetOutputToNull()
