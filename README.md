@@ -32,7 +32,9 @@ voice CLI can also replay a saved multi-step skill.
   outcomes aloud, off by default. It uses Windows' own offline voice and says
   only Howl's fixed short sentences: never what you typed, a field's contents,
   a window's caption or a mail draft. A new reply replaces the one being
-  spoken, Esc twice silences it, and speaking never takes the focus.
+  spoken, Esc twice silences it, and speaking never takes the focus. Pressing
+  the shortcut to talk cuts a reply off at once, so Howl never talks over you;
+  after a Stop it says nothing more about the command you stopped.
 - The result is **Done** only when a change was observed; otherwise the tray
   says the command was sent but no change was confirmed.
 - **Preview first** in the tray menu, or "show me what you would do" before a

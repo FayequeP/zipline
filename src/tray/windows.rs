@@ -847,6 +847,8 @@ impl App {
         }
         self.last_request += 1;
         self.active_request = self.last_request;
+        // A Stop kept the last request quiet; this one may answer aloud again.
+        self.speech.next_request();
         // Each request has its own line, so a correction never runs with the next one.
         self.corrections = CorrectionLine::default();
         self.controls
@@ -905,7 +907,9 @@ impl App {
         let _ = self.speak_setting.save(on);
         if on {
             self.speech.set_enabled(true);
-            self.say(reply_speech::REPLIES_ON);
+            self.speech.next_request();
+            // Not about any request, so a Stop of the last one does not hush it.
+            self.speak(reply_speech::REPLIES_ON);
         } else {
             self.speech.switched_off(&mut self.speech_window);
             // The cut audio still rings in the room: mute for its tail too.
@@ -917,8 +921,23 @@ impl App {
 
     /// Say one fixed sentence and keep the Esc-twice watch on for as long as it may
     /// play. A reply is never spoken when the user turned spoken replies off.
+    /// Nothing is said for a request the user stopped, even when its end arrives before
+    /// the tray has handled the Stop itself.
     fn say(&mut self, text: &'static str) {
         if !self.speech.enabled() {
+            return;
+        }
+        if self.active_request != 0 && self.controls.stop_check(self.active_request).stopped() {
+            self.speech.stopped_by_user();
+            return;
+        }
+        self.speak(text);
+    }
+
+    /// Say one fixed sentence that belongs to no request, and keep the Esc-twice watch
+    /// on for as long as it may play.
+    fn speak(&mut self, text: &'static str) {
+        if !self.speech.enabled() || self.speech.hushed() {
             return;
         }
         self.begin_reply();
@@ -1020,6 +1039,11 @@ impl App {
     }
 
     fn start_voice(&mut self, hold_mode: HoldMode) {
+        // The user is about to speak: cut off a reply still playing, so it neither
+        // talks over them nor reaches the microphone.
+        if reply_speech::barge_in(&self.speech, &mut self.speech_window, Instant::now()) {
+            self.hush();
+        }
         if self.mic.is_open() {
             self.close_mic();
             return;
@@ -1545,6 +1569,7 @@ impl App {
     /// working reports back what it had done, so the result shown stays true.
     fn stop_command(&mut self) {
         self.hush();
+        self.speech.stopped_by_user();
         self.question.clear();
         if let Some(capture) = self.correction_capture.take() {
             capture.cancel.store(true, Ordering::Relaxed);
@@ -1669,6 +1694,7 @@ impl App {
                     unsafe { set_text(self.result, STILL_WORKING) };
                     return;
                 }
+                self.speech.next_request();
                 self.begin_reply();
                 self.watch_speech();
                 let stop = self.controls.fresh_any_stop_check();
@@ -1680,6 +1706,9 @@ impl App {
                     &stop,
                 );
                 self.hush();
+                if stop.stopped() {
+                    self.speech.stopped_by_user();
+                }
                 if !self.begin_saved_task(None) {
                     unsafe { set_text(self.result, &reply.message) };
                     return;
