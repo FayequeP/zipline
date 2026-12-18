@@ -41,10 +41,12 @@ pub trait Speaker: Send {
     fn speaking(&self) -> bool;
 }
 
-/// The reply voice: one speaker, and whether the user turned spoken replies on.
+/// The reply voice: one speaker, whether the user turned spoken replies on, and
+/// whether the user stopped the request now ending, which keeps it quiet.
 #[derive(Clone)]
 pub struct ReplyVoice {
     enabled: Arc<AtomicBool>,
+    hushed: Arc<AtomicBool>,
     speaker: Arc<Mutex<Box<dyn Speaker>>>,
 }
 
@@ -52,6 +54,7 @@ impl ReplyVoice {
     pub fn new(enabled: bool, speaker: impl Speaker + 'static) -> Self {
         Self {
             enabled: Arc::new(AtomicBool::new(enabled)),
+            hushed: Arc::new(AtomicBool::new(false)),
             speaker: Arc::new(Mutex::new(Box::new(speaker))),
         }
     }
@@ -69,9 +72,9 @@ impl ReplyVoice {
     }
 
     /// Say `text`, replacing any reply being spoken: the old one stops first, so two
-    /// replies are never heard at once.
+    /// replies are never heard at once. Nothing is said for a request the user stopped.
     pub fn reply(&self, text: &str) {
-        if !self.enabled() || text.trim().is_empty() {
+        if !self.enabled() || self.hushed() || text.trim().is_empty() {
             return;
         }
         let mut speaker = self.speaker.lock().unwrap_or_else(PoisonError::into_inner);
@@ -92,6 +95,24 @@ impl ReplyVoice {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .speaking()
+    }
+
+    /// The user pressed Stop (the Stop bar, Esc twice or a spoken stop): silence the
+    /// reply and say nothing more until the next request starts, so a stopped request
+    /// never answers back with "Stopped." or a question.
+    pub fn stopped_by_user(&self) {
+        self.hushed.store(true, Ordering::SeqCst);
+        self.stop();
+    }
+
+    /// Whether a Stop is keeping the voice quiet until the next request.
+    pub fn hushed(&self) -> bool {
+        self.hushed.load(Ordering::SeqCst)
+    }
+
+    /// A new request starts, or the user turned replies on: speak again.
+    pub fn next_request(&self) {
+        self.hushed.store(false, Ordering::SeqCst);
     }
 
     /// Silence the reply being spoken, and any waiting behind it. Works even when
@@ -373,6 +394,19 @@ impl SpeakingWindow {
 /// Outside both, the keys are not watched, so Esc twice cannot clear a pending answer.
 pub fn watches_stop(window: &SpeakingWindow, stop_applies: bool, now: Instant) -> bool {
     stop_applies || window.speaking(now)
+}
+
+/// Push-to-talk was pressed: the user is about to speak, so a reply still playing is
+/// cut off at once, without waiting for it to end, and the words that follow run as a
+/// new request. True when a reply was cut off. With spoken replies off nothing plays,
+/// so the press touches nothing and push-to-talk behaves as it always did.
+pub fn barge_in(voice: &ReplyVoice, window: &mut SpeakingWindow, now: Instant) -> bool {
+    if !voice.enabled() || !(voice.speaking() || window.speaking(now)) {
+        return false;
+    }
+    voice.stop();
+    window.silenced();
+    true
 }
 
 /// What a microphone failure says now: nothing while the shortcut press may still be a
@@ -832,6 +866,151 @@ mod tests {
         );
         speech.reply("   ");
         assert!(heard.take().is_empty(), "nothing to say is no reply");
+    }
+
+    /// A voice that plays each reply for two seconds of a fake clock, and notes when
+    /// it was asked to stop.
+    #[derive(Clone)]
+    struct Playing {
+        now: Arc<Mutex<Instant>>,
+        ends: Arc<Mutex<Option<Instant>>>,
+        said: Recorded,
+        stopped_at: Arc<Mutex<Vec<Instant>>>,
+    }
+
+    impl Playing {
+        fn new(now: Instant) -> Self {
+            Self {
+                now: Arc::new(Mutex::new(now)),
+                ends: Arc::default(),
+                said: Recorded::default(),
+                stopped_at: Arc::default(),
+            }
+        }
+
+        fn at(&self) -> Instant {
+            *self.now.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        fn wait(&self, by: Duration) {
+            *self.now.lock().unwrap_or_else(PoisonError::into_inner) += by;
+        }
+    }
+
+    impl Speaker for Playing {
+        fn say(&mut self, text: &str) {
+            *self.ends.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some(self.at() + Duration::from_secs(2));
+            self.said.note(&format!("say {text}"));
+        }
+        fn stop(&mut self) {
+            *self.ends.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            let at = self.at();
+            self.stopped_at
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(at);
+        }
+        fn speaking(&self) -> bool {
+            self.ends
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some_and(|ends| self.at() < ends)
+        }
+    }
+
+    #[test]
+    fn push_to_talk_during_a_reply_cuts_it_off_within_300_ms() {
+        let start = Instant::now();
+        let engine = Playing::new(start);
+        let voice = ReplyVoice::new(true, engine.clone());
+        let mut window = SpeakingWindow::default();
+        voice.reply(NO_ANSWER);
+        window.started(start, true);
+        engine.wait(Duration::from_millis(400));
+        assert!(voice.speaking(), "the two-second reply is still playing");
+        engine.stopped_at.lock().unwrap().clear();
+
+        let pressed = engine.at();
+        assert!(
+            barge_in(&voice, &mut window, pressed),
+            "the press cuts it off"
+        );
+        let stopped = engine.stopped_at.lock().unwrap().clone();
+        assert_eq!(stopped.len(), 1, "the voice is told to stop once");
+        assert!(stopped[0].duration_since(pressed) <= Duration::from_millis(300));
+        assert!(!voice.speaking(), "nothing plays after the press");
+        assert!(
+            !window.speaking(pressed),
+            "Esc twice is no longer held for it"
+        );
+
+        // The words said while the key is held run as a request, which answers aloud.
+        engine.said.take();
+        voice.next_request();
+        voice.reply(DONE);
+        assert_eq!(engine.said.take(), ["say Done."]);
+    }
+
+    #[test]
+    fn push_to_talk_with_nothing_playing_touches_nothing() {
+        let start = Instant::now();
+        let engine = Playing::new(start);
+        let mut window = SpeakingWindow::default();
+        let off = ReplyVoice::new(false, engine.clone());
+        assert!(
+            !barge_in(&off, &mut window, start),
+            "replies off: nothing to cut"
+        );
+        let on = ReplyVoice::new(true, engine.clone());
+        on.reply(DONE);
+        window.started(start, true);
+        // The engine says it ended, but the start-up window may still be open: a press
+        // then cuts the voice anyway, the safe side of not knowing.
+        engine.wait(Duration::from_secs(3));
+        assert!(barge_in(&on, &mut window, engine.at()));
+        on.reply(DONE);
+        window.started(engine.at(), true);
+        engine.wait(SPEECH_WINDOW);
+        engine.stopped_at.lock().unwrap().clear();
+        assert!(
+            !barge_in(&on, &mut window, engine.at()),
+            "a reply long over is not stopped again"
+        );
+        assert!(engine.stopped_at.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn nothing_more_is_said_for_a_request_the_user_stopped() {
+        let heard = Recorded::default();
+        let voice = ReplyVoice::new(true, heard.clone());
+        voice.reply(approval(Impact::Send));
+        voice.stopped_by_user();
+        assert_eq!(heard.take().last().map(String::as_str), Some("stop"));
+        // Everything the stopped request could still end with stays unsaid.
+        for later in [STOPPED, CANCELED, DONE, ASKED, REPLAY_DECLINED, NOT_STARTED] {
+            voice.reply(later);
+        }
+        voice.reply(step_question("This may delete something."));
+        assert!(heard.take().is_empty(), "a stopped request answers nothing");
+        voice.next_request();
+        voice.reply(DONE);
+        assert_eq!(
+            heard.take(),
+            ["stop", "say Done."],
+            "the next request speaks"
+        );
+    }
+
+    #[test]
+    fn with_replies_off_stop_is_unchanged() {
+        let heard = Recorded::default();
+        let voice = ReplyVoice::new(false, heard.clone());
+        voice.stopped_by_user();
+        assert_eq!(heard.take(), ["stop"], "the same stop the tray always sent");
+        voice.next_request();
+        voice.reply(DONE);
+        assert!(heard.take().is_empty(), "off still says nothing");
     }
 
     #[test]
