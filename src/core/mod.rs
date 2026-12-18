@@ -298,6 +298,12 @@ impl InstructionLoop<'_> {
             }
             Err(error) => {
                 report.bounds = self.scope.bounds(target);
+                // An action that needs the screen was never sent, so a dialog that
+                // opens meanwhile is not its doing and it stays failed.
+                if error == ActionError::NeedsForeground {
+                    report.outcome = StepOutcome::ActionFailed(error);
+                    return report;
+                }
                 // A click whose handler opens a modal dialog can time out in the
                 // executor although it landed: the dialog it opened is the evidence.
                 let Some(title) = self.scope.follow_dialog() else {

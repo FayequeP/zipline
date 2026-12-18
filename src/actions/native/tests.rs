@@ -1053,8 +1053,9 @@ fn an_unknown_class_gets_no_window_message() {
     assert_eq!(control_text(desktop.status), "Status");
     assert_eq!(
         executor.execute_with(&action, Route::BackgroundOnly, |_, _| Ok(false)),
-        Err(ActionError::Unavailable),
-        "a control that is not a button, check box or edit gets no message"
+        Err(ActionError::NeedsForeground),
+        "a control that is not a button, check box or edit gets no message, and the \
+         background route will not reach for the pointer instead"
     );
     assert_eq!(window_title(desktop.target), "Howl input target");
 }
@@ -1080,7 +1081,7 @@ fn a_check_box_with_a_toggle_pattern_gets_no_window_message() {
     assert_eq!(check_state(desktop.check), BST_UNCHECKED.0 as isize);
     assert_eq!(
         executor.execute_with(&action, Route::BackgroundOnly, |_, _| Ok(false)),
-        Err(ActionError::Unavailable)
+        Err(ActionError::NeedsForeground)
     );
     assert_eq!(
         check_state(desktop.check),
@@ -1170,7 +1171,7 @@ fn send_input_requires_a_live_lease_and_produces_native_evidence() {
     events.discard_pending();
     assert_eq!(
         executor.execute_with(&action, Route::BackgroundOnly, |_, _| Ok(false)),
-        Err(ActionError::Unavailable)
+        Err(ActionError::NeedsForeground)
     );
     expect_foreground(desktop.previous);
     assert_eq!(

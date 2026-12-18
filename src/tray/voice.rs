@@ -31,12 +31,13 @@ use crate::{
     again::{Again, Last},
     correction::CorrectionLine,
     guide::Tour,
+    jobs::{self, JobEnd},
     live::{self, TargetWindow},
     planner::{self, Question},
     push_to_talk::IdleVoice,
     reply_speech,
     reply_speech::Speaking,
-    safety_controls::{GuardedPresenter, PREVIEW_DWELL, PREVIEW_LIMIT, TaskControls},
+    safety_controls::{GuardedPresenter, PREVIEW_DWELL, PREVIEW_LIMIT, StopCheck, TaskControls},
     shell::{ConfirmationDetail, PendingClarification, Presenter, Preview, StepResult},
     skills::{self, Recorder},
     skills_confirm::SavedStepQuestion,
@@ -62,10 +63,27 @@ pub(super) enum Job {
     Approved(Box<ConfirmationDetail>),
     /// Replay the saved task with this name.
     Replay(String),
+    /// Start a Howl Jr background job toward this goal in the request's window.
+    Background(String),
     /// The wizard's Try it demo: the built-in rules alone run its instruction in the
     /// scratch note it opened, which is the request's target.
     Demo,
 }
+
+/// What a Howl Jr background job tells the tray window, from the job's own thread.
+pub(super) enum JobEvent {
+    /// The job waits on a yes or no. The box closes when the job is stopped.
+    Ask {
+        number: u64,
+        ask: planner::Ask,
+        stop: StopCheck,
+    },
+    /// The job finished, failed, stopped, or paused needing the user's screen.
+    Ended { number: u64, end: JobEnd },
+}
+
+/// Hands a [`JobEvent`] to the tray window and wakes it; false once the window is gone.
+pub(super) type JobNotify = Arc<dyn Fn(JobEvent) -> bool + Send + Sync>;
 
 pub(super) struct Request {
     pub id: u64,
@@ -208,7 +226,9 @@ enum WorkerMessage {
 }
 
 /// The tray's one command thread. Spoken, typed and approved requests run here in turn,
-/// so two commands never drive a window at the same time.
+/// so two commands never drive a window at the same time. A Howl Jr background job
+/// runs on a thread of its own and acts only through UI Automation patterns and window
+/// messages, never the pointer, keyboard or focus a command here may use.
 pub(super) struct Worker {
     start: Sender<WorkerMessage>,
     updates: Receiver<Update>,
@@ -219,7 +239,11 @@ pub(super) struct Worker {
 }
 
 impl Worker {
-    pub fn new(controls: Arc<TaskControls>, local: SharedModel) -> std::io::Result<Self> {
+    pub fn new(
+        controls: Arc<TaskControls>,
+        local: SharedModel,
+        notify: JobNotify,
+    ) -> std::io::Result<Self> {
         let (start, requests) = mpsc::channel();
         let (sender, updates) = mpsc::channel();
         let stopping = Arc::new(AtomicBool::new(false));
@@ -234,7 +258,7 @@ impl Worker {
             .name("howl-tray-voice".into())
             .spawn(move || {
                 work(
-                    requests, sender, &stop, &release, &stopped, &early, &controls, local,
+                    requests, sender, &stop, &release, &stopped, &early, &controls, local, &notify,
                 )
             })?;
         Ok(Self {
@@ -379,6 +403,67 @@ const MICROPHONE_UNAVAILABLE: &str =
     "Could not capture speech. Check your microphone and try again.";
 const NO_TARGET: &str = "No active app window found. Click an app window and try again.";
 
+/// Start a Howl Jr job toward `goal` in `target` and say so, or say why it did not
+/// start. The job runs on its own thread with its own model, so this request ends now
+/// and the next command can start while the job works. A request in preview starts no
+/// job, since a job's steps never wait for Go.
+fn start_job(
+    controls: &Arc<TaskControls>,
+    notify: &JobNotify,
+    target: Option<TargetWindow>,
+    goal: &str,
+    preview: bool,
+) -> Finished {
+    if preview {
+        return Finished::without_action(target, jobs::NOT_IN_PREVIEW);
+    }
+    let Some(target) = target else {
+        return Finished::without_action(None, NO_TARGET)
+            .with_speech(Some(reply_speech::NO_TARGET));
+    };
+    let window = target.clone();
+    let job_goal = goal.to_owned();
+    let job_controls = controls.clone();
+    let asks = notify.clone();
+    let ends = notify.clone();
+    let started = controls.jobs.start(
+        goal,
+        move |context| {
+            let stopped = || context.stopped();
+            let mut ask = |question: &str, reason: &'static str| {
+                let post = |ask| {
+                    asks(JobEvent::Ask {
+                        number: context.number,
+                        ask,
+                        stop: StopCheck::job(context.stop()),
+                    })
+                };
+                planner::ask_text_on_ui(&post, &stopped, question.to_owned(), reason)
+            };
+            planner::run_background(
+                context.number,
+                &job_goal,
+                &target,
+                &mut ask,
+                &|entry| job_controls.log.record(entry),
+                &stopped,
+            )
+        },
+        {
+            let controls = controls.clone();
+            move |entry| controls.log.record(entry)
+        },
+        move |number, end| {
+            ends(JobEvent::Ended { number, end });
+        },
+    );
+    let detail = match started {
+        Ok(number) => jobs::started_message(number, goal),
+        Err(message) => message,
+    };
+    Finished::without_action(Some(window), detail)
+}
+
 /// The install the setup wizard found, if it is complete.
 fn detected_voice() -> Option<howlpc::voice::setup::VoicePaths> {
     let root = howlpc::voice::setup::default_voice_root();
@@ -455,8 +540,9 @@ fn work(
     release_button: &AtomicBool,
     stopped_through: &AtomicU64,
     early_launches: &EarlyLaunches,
-    controls: &TaskControls,
+    controls: &Arc<TaskControls>,
     local: SharedModel,
+    notify: &JobNotify,
 ) {
     let mut voice = IdleVoice::new(IDLE_UNLOAD);
     let mut journal = Journal::default();
@@ -547,6 +633,9 @@ fn work(
                 }
                 Some(Err(nothing)) => return Finished::without_action(target.clone(), nothing),
             };
+            if let Some(goal) = jobs::background_goal(&text) {
+                return start_job(controls, notify, target.clone(), goal, presenter.preview);
+            }
             if let Some(ran) = skills::handle(
                 &text,
                 presenter.preview,
@@ -593,6 +682,11 @@ fn work(
             Finished::from_task(target, result, question).with_speech(tasks.take_reply())
         };
         let finished = match request.job {
+            Job::Background(typed) => {
+                let text = previewed(&typed, &mut presenter);
+                let goal = jobs::background_goal(text).unwrap_or(text);
+                start_job(controls, notify, target, goal, presenter.preview)
+            }
             Job::Typed(typed) => {
                 let text = previewed(&typed, &mut presenter);
                 instruct(

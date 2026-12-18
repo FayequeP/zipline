@@ -1,7 +1,8 @@
 //! The safety controls on a Windows desktop: a small Stop bar that takes clicks without
 //! taking focus, with Go and Skip for a step shown in preview, low-level input hooks that
 //! pause a command when the user touches the mouse or keyboard, release of any key or
-//! button Howl left held, and a confirmation box that cancels itself when nobody answers.
+//! button Howl left held, a confirmation box that cancels itself when nobody answers,
+//! and a background job's question, which opens without taking the focus.
 //!
 //! The overlay's outline and label let clicks through to the app underneath, so they
 //! cannot hold a button. The Stop bar is its own topmost, non-activating tool window in
@@ -29,8 +30,9 @@ use windows::{
         Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::{
             CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_WINDOW, CreateFontW, DEFAULT_CHARSET,
-            DEFAULT_PITCH, DeleteObject, FW_NORMAL, FW_SEMIBOLD, GetSysColorBrush, HFONT,
-            OUT_DEFAULT_PRECIS,
+            DEFAULT_PITCH, DT_CALCRECT, DT_NOPREFIX, DT_WORDBREAK, DeleteObject, DrawTextW,
+            FW_NORMAL, FW_SEMIBOLD, GetDC, GetSysColorBrush, HFONT, OUT_DEFAULT_PRECIS, ReleaseDC,
+            SelectObject,
         },
         System::{
             LibraryLoader::GetModuleHandleW,
@@ -1175,6 +1177,306 @@ unsafe fn find_box(owner: isize) -> Option<HWND> {
         );
     }
     search.found
+}
+
+const QUESTION_CLASS: PCWSTR = w!("HowlPCJobQuestion");
+/// The question window's width and spacing at 96 DPI.
+const QUESTION_WIDTH: i32 = 380;
+const QUESTION_PAD: i32 = 12;
+const QUESTION_BUTTON: (i32, i32) = (80, 28);
+const SS_NOPREFIX: u32 = 0x0080;
+
+/// The open job question on this thread: the question runs its own loop on its own
+/// thread, so each thread has at most one.
+struct Questioning {
+    started: Instant,
+    limit: Duration,
+    stop: StopCheck,
+    clicked_ok: bool,
+}
+
+thread_local! {
+    static QUESTION: std::cell::RefCell<Option<Questioning>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Ask a background job's question with OK and Cancel, Cancel the default, in a
+/// small window that never takes the focus: the user keeps typing where they are, and a
+/// click on it does not activate it, like the Stop bar. The caption counts down; when
+/// `limit` passes with no answer, or the job `stop` follows is stopped, it closes as no.
+/// Only OK clicked in time, before any Stop, approves, and a window that cannot open is
+/// a no. It runs its own message loop on the calling thread, so call it off the tray's
+/// loop, which then keeps running while the question waits.
+pub fn ask_without_focus(question: &str, limit: Duration, stop: &StopCheck) -> Answer {
+    ask_timed(
+        stop,
+        limit,
+        || unsafe { show_question(question, limit, stop) },
+        || {},
+    )
+}
+
+unsafe fn show_question(question: &str, limit: Duration, stop: &StopCheck) -> (bool, Duration) {
+    let started = Instant::now();
+    QUESTION.with(|open| {
+        *open.borrow_mut() = Some(Questioning {
+            started,
+            limit,
+            stop: stop.clone(),
+            clicked_ok: false,
+        })
+    });
+    unsafe {
+        if let Some((window, font)) = create_question(question, limit) {
+            let mut message = MSG::default();
+            while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+            if IsWindow(Some(window)).as_bool() {
+                let _ = DestroyWindow(window);
+            }
+            let _ = DeleteObject(font.into());
+        }
+    }
+    let clicked_ok = QUESTION.with(|open| {
+        open.borrow_mut()
+            .take()
+            .is_some_and(|question| question.clicked_ok)
+    });
+    (clicked_ok, started.elapsed())
+}
+
+/// The question window, shown without activation above the Stop bar's corner.
+unsafe fn create_question(question: &str, limit: Duration) -> Option<(HWND, HFONT)> {
+    unsafe {
+        let instance = HINSTANCE(GetModuleHandleW(None).ok()?.0);
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(question_proc),
+            hInstance: instance,
+            hCursor: LoadCursorW(None, IDC_ARROW).ok()?,
+            hbrBackground: GetSysColorBrush(COLOR_WINDOW),
+            lpszClassName: QUESTION_CLASS,
+            ..Default::default()
+        };
+        // A second registration fails harmlessly when another question opens.
+        RegisterClassW(&class);
+        let dpi = GetDpiForSystem() as i32;
+        let scale = |value: i32| (value * dpi + 48) / 96;
+        let font = CreateFontW(
+            -scale(14),
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            DEFAULT_PITCH.0.into(),
+            w!("Segoe UI"),
+        );
+        let mut text: Vec<u16> = format!("{question}\r\n\r\n{}", confirm_note(limit))
+            .encode_utf16()
+            .collect();
+        let text_width = scale(QUESTION_WIDTH - 2 * QUESTION_PAD);
+        let mut measured = RECT {
+            right: text_width,
+            ..Default::default()
+        };
+        let screen = GetDC(None);
+        let previous = SelectObject(screen, font.into());
+        DrawTextW(
+            screen,
+            &mut text,
+            &mut measured,
+            DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX,
+        );
+        SelectObject(screen, previous);
+        ReleaseDC(None, screen);
+        text.push(0);
+        let text_height = measured.bottom.max(scale(20));
+        let pad = scale(QUESTION_PAD);
+        let (button_width, button_height) = (scale(QUESTION_BUTTON.0), scale(QUESTION_BUTTON.1));
+        let client = (
+            scale(QUESTION_WIDTH),
+            pad + text_height + pad + button_height + pad,
+        );
+        let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+        let ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let mut frame = RECT {
+            right: client.0,
+            bottom: client.1,
+            ..Default::default()
+        };
+        let _ = AdjustWindowRectEx(&mut frame, style, false, ex_style);
+        let size = (frame.right - frame.left, frame.bottom - frame.top);
+        let caption: Vec<u16> = confirm_caption(seconds_left(Duration::ZERO, limit))
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        let window = CreateWindowExW(
+            ex_style,
+            QUESTION_CLASS,
+            PCWSTR(caption.as_ptr()),
+            style,
+            0,
+            0,
+            size.0,
+            size.1,
+            None,
+            None,
+            Some(instance),
+            None,
+        );
+        let Ok(window) = window else {
+            let _ = DeleteObject(font.into());
+            return None;
+        };
+        let child = |class: PCWSTR, text: PCWSTR, style: u32, rect: [i32; 4], id: i32| {
+            let [x, y, width, height] = rect;
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class,
+                text,
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(style),
+                x,
+                y,
+                width,
+                height,
+                Some(window),
+                Some(HMENU(id as isize as *mut _)),
+                Some(instance),
+                None,
+            )
+            .ok()?;
+            SendMessageW(
+                hwnd,
+                WM_SETFONT,
+                Some(WPARAM(font.0 as usize)),
+                Some(LPARAM(1)),
+            );
+            Some(hwnd)
+        };
+        let buttons_y = pad + text_height + pad;
+        let cancel_x = client.0 - pad - button_width;
+        let built = child(
+            w!("STATIC"),
+            PCWSTR(text.as_ptr()),
+            SS_NOPREFIX,
+            [pad, pad, text_width, text_height],
+            0,
+        )
+        .and(child(
+            w!("BUTTON"),
+            w!("Cancel"),
+            BS_DEFPUSHBUTTON as u32,
+            [cancel_x, buttons_y, button_width, button_height],
+            IDCANCEL.0,
+        ))
+        .and(child(
+            w!("BUTTON"),
+            w!("OK"),
+            BS_PUSHBUTTON as u32,
+            [
+                cancel_x - scale(8) - button_width,
+                buttons_y,
+                button_width,
+                button_height,
+            ],
+            IDOK.0,
+        ));
+        if built.is_none() || SetTimer(Some(window), 1, CONFIRM_TICK_MS, None) == 0 {
+            let _ = DestroyWindow(window);
+            let _ = DeleteObject(font.into());
+            return None;
+        }
+        let mut work = RECT::default();
+        let _ = SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some((&mut work as *mut RECT).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+        // Above the Stop bar's place, so the two never cover each other.
+        let above_bar = work.bottom - scale(BAR_SIZE.1 + BAR_MARGIN);
+        let (x, y) = bar_origin(
+            [work.left, work.top, work.right, above_bar],
+            size,
+            scale(BAR_MARGIN),
+        );
+        let _ = SetWindowPos(
+            window,
+            Some(HWND_TOP),
+            x,
+            y,
+            size.0,
+            size.1,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        Some((window, font))
+    }
+}
+
+unsafe extern "system" fn question_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        match message {
+            // A click on the question must not take focus from where the user works.
+            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            WM_COMMAND => {
+                let id = (wparam.0 & 0xffff) as i32;
+                if id == IDOK.0 || id == IDCANCEL.0 {
+                    QUESTION.with(|open| {
+                        if let Some(question) = open.borrow_mut().as_mut() {
+                            question.clicked_ok = id == IDOK.0;
+                        }
+                    });
+                    let _ = DestroyWindow(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_TIMER => {
+                let state = QUESTION.with(|open| {
+                    open.borrow().as_ref().map(|question| {
+                        (
+                            seconds_left(question.started.elapsed(), question.limit),
+                            question.stop.stopped(),
+                        )
+                    })
+                });
+                match state {
+                    Some((left, false)) if left > 0 => {
+                        let caption: Vec<u16> =
+                            confirm_caption(left).encode_utf16().chain([0]).collect();
+                        let _ = SetWindowTextW(hwnd, PCWSTR(caption.as_ptr()));
+                    }
+                    _ => {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                }
+                LRESULT(0)
+            }
+            // The close button is a Cancel.
+            WM_CLOSE => {
+                let _ = DestroyWindow(hwnd);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                let _ = KillTimer(Some(hwnd), 1);
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, message, wparam, lparam),
+        }
+    }
 }
 
 /// Ask before clearing the log: it is the user's record and cannot be brought back.

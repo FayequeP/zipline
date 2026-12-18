@@ -4,6 +4,7 @@
 
 use crate::{
     activity_log::{ActivityLog, Answer, Entry, Typed},
+    jobs::Jobs,
     shell::{Presenter, Preview},
 };
 use howlpc::core::contract::{Proceed, Report};
@@ -80,6 +81,8 @@ pub struct TaskControls {
     pub dispatch: DispatchWindow,
     /// The Go or Skip for the step a request in preview shows.
     pub step: StepGate,
+    /// The Howl Jr background job, which Stop ends too.
+    pub jobs: Jobs,
     /// A Stop taken while a box that belongs to no running request was open.
     asking_stop: Arc<AtomicBool>,
 }
@@ -93,6 +96,7 @@ impl TaskControls {
             active: AtomicU64::new(0),
             dispatch: DispatchWindow::default(),
             step: StepGate::default(),
+            jobs: Jobs::default(),
             asking_stop: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -120,11 +124,12 @@ impl TaskControls {
         self.any_stop_check()
     }
 
-    /// Stop the request the window thread last started, from wherever the stop arrives,
-    /// even from inside a menu or message box.
+    /// Stop the request the window thread last started, and the background job, from
+    /// wherever the stop arrives, even from inside a menu or message box.
     pub fn request_stop(&self) {
         self.stopped_through
             .fetch_max(self.active.load(Ordering::SeqCst), Ordering::SeqCst);
+        self.jobs.stop_all();
     }
 
     #[cfg(test)]
@@ -155,17 +160,28 @@ impl TaskControls {
     }
 }
 
-/// Whether the request a step question belongs to has been stopped. It can be read from
-/// any thread, including the timer that runs while the question's box is open.
+/// Whether the request or background job a step question belongs to has been stopped.
+/// It can be read from any thread, including the timer that runs while the question's
+/// box is open.
 #[derive(Clone, Debug)]
 pub struct StopCheck {
     through: Arc<AtomicU64>,
     id: u64,
-    /// A box with no request of its own: any Stop taken while it is open counts.
+    /// A box with no request of its own, or a background job's question: set once a
+    /// Stop that counts for it is taken.
     asking: Option<Arc<AtomicBool>>,
 }
 
 impl StopCheck {
+    /// Follows a background job's stop.
+    pub fn job(stop: Arc<AtomicBool>) -> Self {
+        Self {
+            through: Arc::new(AtomicU64::new(0)),
+            id: 0,
+            asking: Some(stop),
+        }
+    }
+
     pub fn stopped(&self) -> bool {
         if let Some(asking) = &self.asking {
             return asking.load(Ordering::SeqCst);

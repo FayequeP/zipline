@@ -413,7 +413,7 @@ fn notepad_writes_and_saves_a_document() {
             },
             Route::BackgroundOnly,
         ),
-        Err(ActionError::Unavailable)
+        Err(ActionError::NeedsForeground)
     );
     native_step(&mut save, "append .txt to File name");
     wait_for(&mut save.0, "Save As exposes the Save button", |element| {

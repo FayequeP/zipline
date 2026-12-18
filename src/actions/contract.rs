@@ -59,6 +59,9 @@ pub enum ActionError {
     StaleTarget,
     /// Nothing was sent.
     Unavailable,
+    /// The action has no UI Automation pattern to run it in the background, and the
+    /// route does not allow the pointer, keyboard focus or clipboard.
+    NeedsForeground,
     /// Windows took only part of the input, so some of it may have reached the window.
     Interrupted,
 }

@@ -133,6 +133,9 @@ const SKIPPED_BY_USER: &str = "the user chose Skip in preview, so this step did 
 const MODEL_OFF: &str =
     "The cloud model was switched off, so the task stopped. Nothing more was sent.";
 const SUMMARY_LIMIT: usize = 120;
+const TYPE_ANSWER: &str = "Type your answer to continue.";
+/// What the planner is told when a step needed the user's screen and did not run.
+const NEEDS_SCREEN: &str = "the step needs the pointer, keyboard or focus, so it did not run";
 /// A table with fewer controls than this shows the model too little of the window, so a
 /// model that sees gets a screenshot too.
 const THIN_TABLE: usize = 4;
@@ -256,6 +259,13 @@ pub trait Desk {
     fn is_password(&mut self, element: ElementRef) -> Option<bool>;
     /// Whether the control with keyboard focus is a password field.
     fn focused_is_password(&mut self) -> Option<bool>;
+    /// Whether the desk may take the user's screen: open or switch windows, press
+    /// keys, move the pointer or write the clipboard. A background job's desk may not,
+    /// so such a step pauses the job before any other check, the launch question and
+    /// the password guard included, can end it another way.
+    fn takes_screen(&self) -> bool {
+        true
+    }
 
     /// A capture of the scope window's client area, kept in memory, for a model that
     /// sees. The desk refuses while a password field has, or may have, the keyboard
@@ -452,6 +462,9 @@ enum Halt {
     },
     Password,
     ModelOff,
+    /// The step, described as the activity log names it, needs the pointer, keyboard,
+    /// focus or clipboard, which this task may not take.
+    NeedsScreen(String),
 }
 
 /// Control ids for the whole task. An id is bound to the control's identity (UI
@@ -1393,6 +1406,9 @@ impl State<'_, '_> {
         if self.stopped() {
             return Execution::Failed(STOPPED_BY_USER.into());
         }
+        if takes_screen(&action.op) && !self.desk.takes_screen() {
+            return self.needs_screen(&action.op);
+        }
         let window = self.desk.scope_window();
         self.people.presenter.acting_in(window);
         match &action.op {
@@ -1456,6 +1472,22 @@ impl State<'_, '_> {
             Op::Inspect { area } => self.inspect(*area, table),
             _ => self.run_in_loop(action, table, approved),
         }
+    }
+
+    /// A step that needs the screen, on a desk that may not take it: nothing is sent and
+    /// the task halts. The step is named in the log's masked words, so the end notice
+    /// never echoes typed text.
+    fn needs_screen(&mut self, op: &Op) -> Execution {
+        let (instruction, control, words) = self.log_words(op);
+        self.halt = Some(Halt::NeedsScreen(instruction.clone()));
+        (self.people.log)(Entry::window_step(
+            instruction,
+            control,
+            words,
+            StepOutcome::ActionFailed(ActionError::NeedsForeground),
+            false,
+        ));
+        Execution::Failed(NEEDS_SCREEN.into())
     }
 
     /// Open an app or press keys, outside the instruction loop, noting in the typed
@@ -1777,9 +1809,15 @@ impl State<'_, '_> {
         if let Some(halt) = operator.halt {
             self.halt = Some(halt);
         }
+        // Named in the log's masked words: the end notice must not echo typed text.
+        let step_name = operator.log_description;
         self.typed = before;
         self.typed
             .note_outcome(&report.outcome, loop_operation(&action.op).as_ref());
+        if report.outcome == StepOutcome::ActionFailed(ActionError::NeedsForeground) {
+            self.halt = Some(Halt::NeedsScreen(step_name));
+            return Execution::Failed(NEEDS_SCREEN.into());
+        }
         self.outcome(report)
     }
 
@@ -2123,6 +2161,8 @@ pub struct Ended {
     /// What to say aloud instead of the outcome's own sentence, from
     /// [`crate::reply_speech`]'s fixed wording. It never holds text Howl typed.
     pub reply: Option<&'static str>,
+    /// The task stopped before a step that needs the user's screen.
+    pub needs_screen: bool,
 }
 
 /// A task and the control ids its model has seen. The ids stay with the task, so
@@ -3010,6 +3050,10 @@ fn stop_note(
         (_, Some(Halt::Password)) => secret_field::PASSWORD_REFUSAL.to_owned(),
         // Stop closes an open step question as a no; the user stopped, not declined.
         _ if stopped => return None,
+        (_, Some(Halt::NeedsScreen(_))) => format!(
+            "Needs your screen to {}.",
+            action(latest()).unwrap_or_else(|| "run a step".to_owned())
+        ),
         (_, Some(Halt::Declined(_))) => declined(latest()),
         (_, Some(Halt::NoAnswer(_))) => format!(
             "No answer in {} s, so Howl did not {}.",
@@ -3127,6 +3171,7 @@ fn ended(
     let stop = |message: String, reply: Option<&'static str>| {
         (StepOutcome::Stopped, message, false, reply)
     };
+    let needs_screen = !stopped && matches!(halt, Some(Halt::NeedsScreen(_)));
     let (outcome, message, asked, reply) = match (outcome, halt) {
         (_, Some(Halt::Blocked { name, .. })) => (
             StepOutcome::Blocked,
@@ -3149,6 +3194,16 @@ fn ended(
         ),
         // Stop closes an open step question as a no; the user stopped, not declined.
         _ if stopped => stop(format!("Stopped. {progress}"), Some(reply_speech::STOPPED)),
+        // Only a background job's desk refuses the screen, and a job speaks nothing.
+        (_, Some(Halt::NeedsScreen(description))) => (
+            StepOutcome::ActionFailed(ActionError::NeedsForeground),
+            format!(
+                "Needs your screen: Howl did not {}, because it needs the pointer, keyboard or focus. {progress}",
+                shell::brief(&lowercase_first(&description), SUMMARY_LIMIT)
+            ),
+            false,
+            None,
+        ),
         (_, Some(Halt::NoAnswer(description))) => stop(
             format!(
                 "Stopped: no answer in {} s, so Howl did not {}. {progress}",
@@ -3191,7 +3246,7 @@ fn ended(
         (Outcome::Asked(question), None) => (
             StepOutcome::Ambiguous,
             format!(
-                "{} Type your answer to continue.",
+                "{} {TYPE_ANSWER}",
                 shell::brief(question.trim(), SUMMARY_LIMIT)
             ),
             true,
@@ -3227,7 +3282,26 @@ fn ended(
         asked,
         note,
         reply,
+        needs_screen,
     }
+}
+
+/// The model's question in a task's message, without the line that says how to answer
+/// it in the foreground.
+pub fn question_only(message: &str) -> &str {
+    message
+        .strip_suffix(TYPE_ANSWER)
+        .unwrap_or(message)
+        .trim_end()
+}
+
+/// Whether `op` needs the user's screen: it opens or switches windows, presses keys,
+/// moves the pointer or writes the clipboard.
+fn takes_screen(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Open { .. } | Op::Switch { .. } | Op::Press { .. } | Op::Point { .. } | Op::Copy { .. }
+    )
 }
 
 /// Whether the user's own words ask for a copy, as the whole word "copy" anywhere in
@@ -13823,8 +13897,12 @@ mod tests {
     }
 }
 
+#[cfg(all(windows, test))]
+pub(super) use tray::LiveDesk;
 #[cfg(windows)]
-pub(super) use tray::{Ask, Tasks, ask_on_ui, early_step, open_early, warm_up};
+pub(super) use tray::{
+    Ask, Tasks, ask_on_ui, ask_text_on_ui, early_step, open_early, run_background, warm_up,
+};
 
 /// The tray's live side: the window and desktop, the chosen model, the question box,
 /// and the task kept while the model waits for the user's answer.
@@ -13832,6 +13910,7 @@ pub(super) use tray::{Ask, Tasks, ask_on_ui, early_step, open_early, warm_up};
 #[allow(unsafe_code)]
 mod tray {
     use super::*;
+    use crate::jobs::{EndKind, JobEnd, JobPeople, run_job};
     use crate::{
         correction::CorrectionLine,
         live::{self, TargetWindow},
@@ -13910,10 +13989,21 @@ mod tray {
         stopped: &dyn Fn() -> bool,
         question: &Question,
     ) -> Option<Answer> {
+        ask_text_on_ui(post, stopped, question.text(), question.reason)
+    }
+
+    /// [`ask_on_ui`] for a question already worded, such as a background job's, which
+    /// names the job.
+    pub fn ask_text_on_ui(
+        post: &dyn Fn(Ask) -> bool,
+        stopped: &dyn Fn() -> bool,
+        question: String,
+        reason: &'static str,
+    ) -> Option<Answer> {
         let (answer, answered) = mpsc::sync_channel(1);
         if !post(Ask {
-            question: question.text(),
-            reason: question.reason,
+            question,
+            reason,
             answer,
         }) {
             return None;
@@ -13950,7 +14040,7 @@ mod tray {
         }
     }
 
-    struct LiveDesk {
+    pub struct LiveDesk {
         /// `None` while no app window is in front.
         scope: Option<WindowScope>,
         nowhere: NoWindow,
@@ -13958,6 +14048,17 @@ mod tray {
     }
 
     impl LiveDesk {
+        /// Read `target` to act in it.
+        pub fn for_target(target: &TargetWindow) -> Option<Self> {
+            let scope =
+                WindowScope::attach(HWND(target.hwnd as *mut _), target.title.clone()).ok()?;
+            Some(Self {
+                scope: Some(scope),
+                nowhere: NoWindow,
+                desktop: NativeDesktop::new(),
+            })
+        }
+
         fn window(&self) -> Option<TargetWindow> {
             self.scope.as_ref().map(|scope| TargetWindow {
                 hwnd: scope.window().0 as isize,
@@ -14908,6 +15009,85 @@ mod tray {
             (window, ended.result, ended.asked)
         }
     }
+    /// Run Howl Jr job `number` toward `goal` in `target`, with its own model, so the
+    /// tray's command thread stays free. Runs on the job's own thread.
+    pub fn run_background(
+        number: u64,
+        goal: &str,
+        target: &TargetWindow,
+        ask: &mut dyn FnMut(&str, &'static str) -> Option<Answer>,
+        log: &dyn Fn(Entry),
+        stopped: &dyn Fn() -> bool,
+    ) -> JobEnd {
+        let not_run = |message: String| {
+            log(Entry::note(EndKind::DidNotFinish.words()).in_job(number));
+            JobEnd {
+                kind: EndKind::DidNotFinish,
+                message,
+            }
+        };
+        let saved_cloud =
+            || SettingsFile::default_location().map_or(Ok(ModelSettings::Off), |file| file.load());
+        let install = LocalInstall::default_root().map(LocalInstall::new);
+        let choice = saved_choice(saved_cloud(), install.as_ref());
+        // The settings are read again before each request, so switching the cloud model
+        // off in the Models window stops a running job.
+        let model_on = {
+            let choice = choice.clone();
+            move || choice.still_on(saved_cloud())
+        };
+        // The job's own local model slot: the command thread keeps its own, so neither
+        // waits for the other.
+        let slot = SharedModel::default();
+        let mut cloud_model;
+        let mut local_model;
+        let mut unready;
+        let model: &mut dyn Model = match choice {
+            Choice::None(message) => return not_run(message),
+            Choice::Cloud(settings) => match models::open(&settings, CredentialStore::default()) {
+                Ok(Some(model)) => {
+                    cloud_model = model;
+                    &mut cloud_model
+                }
+                Ok(None) => return not_run(NEEDS_MODEL.into()),
+                Err(failure) => return not_run(format!("{} {NOTHING_RUN}", failure.message())),
+            },
+            Choice::Local(spec) => {
+                let Some(install) = install else {
+                    return not_run(NOT_DOWNLOADED.into());
+                };
+                let wanted = LocalModel::new(LocalModelConfig::new(install, spec.clone()));
+                match ready_local(&slot, wanted, stopped, &|_| {}) {
+                    Ok(local) => {
+                        local_model = local;
+                        &mut *local_model
+                    }
+                    Err(failed) => {
+                        unready = failed;
+                        &mut unready
+                    }
+                }
+            }
+        };
+        let Some(mut desk) = LiveDesk::for_target(target) else {
+            return not_run(format!("Could not connect to \"{}\".", target.title));
+        };
+        run_job(
+            number,
+            goal,
+            model,
+            &mut desk,
+            JobPeople {
+                ask,
+                log,
+                stopped,
+                model_on: &model_on,
+            },
+            &SystemClock::default(),
+            VERIFY_TIMEOUT,
+        )
+    }
+
     /// A live window that draws its own canvas and has no UI Automation children: a
     /// blue square on white that a mouse drag moves. Run by the `windows-tasks` job.
     #[cfg(test)]

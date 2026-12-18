@@ -12,7 +12,11 @@ Two executors carry out actions:
   the first included, that the window is still in front and that the app's
   `input::DriveControl` (the tray's Stop and pause) has not halted the command;
   held keys are let go, and an early end the user did not ask for pauses the
-  command.
+  command. An action with `Route::BackgroundOnly` never falls back to real input:
+  when neither a pattern nor a window message carries it, it fails as
+  `NeedsForeground`. That route also turns off UI Automation's own focus move
+  before a pattern call (`AutoSetFocus`), so the user's focused window stays in
+  front.
 - A window message stands in for a missing pattern on a classic control, and only
   when the control has none of the Invoke, Toggle or Value patterns that the
   operation did not already try: a click for invoke or toggle on a `Button`,

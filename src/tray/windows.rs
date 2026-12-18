@@ -4,6 +4,7 @@ use crate::{
     demo_note::DemoNote,
     guide::Tour,
     instance::Instance,
+    jobs::JobEnd,
     listen::{HandsFree, Heard},
     live::{self, TargetWindow},
     models_window,
@@ -19,7 +20,7 @@ use crate::{
     shell::{self, ConfirmationDetail, PendingClarification},
     skills::{self as saved, MenuChoice},
     skills_confirm::SavedStepQuestion,
-    voice::{self, Finished, HoldMode, Job, Request, UpdateKind, Worker},
+    voice::{self, Finished, HoldMode, Job, JobEvent, JobNotify, Request, UpdateKind, Worker},
     wizard::{
         self, DemoState, LaunchOptions, MicTestOutcome, PracticeState, VoiceDownloadState,
         WizardState, WizardStep,
@@ -82,8 +83,8 @@ use windows::{
                 UnregisterHotKey, VK_ESCAPE, VK_SPACE,
             },
             Shell::{
-                NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_WARNING, NIM_ADD,
-                NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, NOTIFYICON_VERSION_4,
+                NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO, NIIF_WARNING,
+                NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, NOTIFYICON_VERSION_4,
                 NOTIFYICONDATAW, Shell_NotifyIconW, ShellExecuteW,
             },
             WindowsAndMessaging::*,
@@ -103,6 +104,8 @@ const TRAY_CALLBACK: u32 = WM_APP + 1;
 const TRAY_EVENT: u32 = WM_APP + 2;
 const CONTROL_EVENT: u32 = WM_APP + 3;
 const RESTORE_TRAY: u32 = WM_APP + 4;
+/// A Howl Jr background job has news; the events wait in `App::job_rx`.
+const JOB_EVENT: u32 = WM_APP + 5;
 const WORKER_EVENT: u32 = WM_APP + 6;
 const STOP_EVENT: u32 = WM_APP + 7;
 const HOTKEY: i32 = 1;
@@ -153,6 +156,7 @@ const STOP: usize = 111;
 const ACTIVITY_LOG: usize = 112;
 const CLEAR_LOG: usize = 113;
 const PREVIEW_FIRST: usize = 114;
+const RUN_BACKGROUND: usize = 116;
 const DRIVE_MODE: usize = 115;
 const SPEAK_REPLIES: usize = 120;
 const OPEN_MIC: usize = 135;
@@ -325,6 +329,9 @@ struct App {
     voice_cancel: RefCell<Arc<AtomicBool>>,
     worker_tx: Sender<WorkerEvent>,
     worker_rx: Receiver<WorkerEvent>,
+    /// News from the Howl Jr background job, read on the tray's own loop.
+    job_tx: Sender<JobEvent>,
+    job_rx: Receiver<JobEvent>,
     tray: NOTIFYICONDATAW,
     hotkey: bool,
     voice: Option<Worker>,
@@ -504,6 +511,14 @@ impl App {
             layout.label(command, shortcut, [24, 230, 472, 21], fonts.body)?;
             layout.button(
                 command,
+                w!("Run in &background"),
+                [24, 258, 228, 28],
+                RUN_BACKGROUND,
+                fonts.body,
+                false,
+            )?;
+            layout.button(
+                command,
                 w!("&Setup guide"),
                 [260, 258, 98, 28],
                 SETUP,
@@ -652,6 +667,7 @@ impl App {
             }
             let first_run_marker = wizard::first_run_marker_path();
             let (worker_tx, worker_rx) = mpsc::channel();
+            let (job_tx, job_rx) = mpsc::channel();
 
             let mut app = Self {
                 command,
@@ -710,6 +726,8 @@ impl App {
                 voice_cancel: RefCell::new(Arc::new(AtomicBool::new(false))),
                 worker_tx,
                 worker_rx,
+                job_tx,
+                job_rx,
             };
             if !app.add_tray() {
                 return Err(Error::new(
@@ -774,6 +792,8 @@ impl App {
                         self.add_tray();
                     }
                     WORKER_EVENT => self.drain_worker_events(),
+                    // Read below, with any event a box's own loop woke for.
+                    JOB_EVENT => {}
                     CONTROL_EVENT => self.control_event(msg.wParam.0, msg.lParam.0),
                     _ if self.keyboard(&msg) => {}
                     _ => {
@@ -782,6 +802,7 @@ impl App {
                     }
                 }
                 self.show_safety_changes();
+                self.drain_job_events();
             }
         }
     }
@@ -840,7 +861,8 @@ impl App {
         // A hint left over from the last command no longer hides on its old deadline.
         self.hide_hint_at = None;
         if self.voice.is_none() {
-            self.voice = Worker::new(self.controls.clone(), self.local.clone()).ok();
+            self.voice =
+                Worker::new(self.controls.clone(), self.local.clone(), self.job_notify()).ok();
         }
         if let Some(voice) = &self.voice {
             voice.clear_early(self.active_request);
@@ -1200,7 +1222,8 @@ impl App {
         });
     }
 
-    fn submit_typed(&mut self) {
+    /// Run the typed instruction, or start it as a Howl Jr background job.
+    fn submit_typed(&mut self, background: bool) {
         let text = unsafe { window_text(self.command_edit) };
         let text = text.trim();
         if text.is_empty() {
@@ -1247,7 +1270,12 @@ impl App {
             self.overlay = WindowsOverlay::new().ok();
         }
         self.render_voice_status();
-        if !self.send(target, Job::Typed(text.to_string())) {
+        let job = if background {
+            Job::Background(text.to_owned())
+        } else {
+            Job::Typed(text.to_owned())
+        };
+        if !self.send(target, job) {
             self.finish_unstarted();
         }
     }
@@ -1523,6 +1551,69 @@ impl App {
         ask.answer(answer);
     }
 
+    /// Hands a background job's news to this window, from the job's thread.
+    fn job_notify(&self) -> JobNotify {
+        let events = self.job_tx.clone();
+        let window = self.command.0 as usize;
+        Arc::new(move |event| {
+            let sent = events.send(event).is_ok();
+            if sent {
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(window as *mut _)),
+                        JOB_EVENT,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+            sent
+        })
+    }
+
+    /// Show the background job's questions and tell the user how jobs ended. A question
+    /// waits on its own thread in a window that never takes the focus, so the tray's
+    /// loop and the user's own commands keep going while it is open. A thread that
+    /// cannot start drops the question, which the job counts as no.
+    fn drain_job_events(&mut self) {
+        while let Ok(event) = self.job_rx.try_recv() {
+            match event {
+                JobEvent::Ask { number, ask, stop } => {
+                    let controls = self.controls.clone();
+                    let _ = thread::Builder::new()
+                        .name("howl-jr-question".into())
+                        .spawn(move || {
+                            let answer =
+                                safety::ask_without_focus(&ask.question, CONFIRM_TIMEOUT, &stop);
+                            if answer == Answer::Stopped {
+                                controls
+                                    .log
+                                    .record(Entry::stopped_step_question().in_job(number));
+                            }
+                            ask.answer(answer);
+                        });
+                }
+                JobEvent::Ended { number, end } => self.notify_job(number, &end),
+            }
+        }
+    }
+
+    /// Show how a background job ended in a notification from the tray icon.
+    fn notify_job(&self, number: u64, end: &JobEnd) {
+        let (title, text) = end.notice(number);
+        let mut notice = self.tray;
+        notice.uFlags = NIF_INFO;
+        notice.dwInfoFlags = match end.kind {
+            crate::jobs::EndKind::Finished | crate::jobs::EndKind::StoppedByYou => NIIF_INFO,
+            _ => NIIF_WARNING,
+        };
+        fill_wide(&mut notice.szInfoTitle, &title);
+        fill_wide(&mut notice.szInfo, &text);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &notice);
+        }
+    }
+
     fn schedule_hide(&mut self, seconds: u64) {
         self.hide_hint_at = Some(Instant::now() + Duration::from_secs(seconds));
         let _ = unsafe { SetTimer(Some(self.command), HINT_TIMER, seconds as u32 * 1000, None) };
@@ -1550,6 +1641,16 @@ impl App {
             capture.cancel.store(true, Ordering::Relaxed);
         }
         self.close_mic();
+        // Stop ends the background job too. A running job reports its own end; a
+        // job paused for the user's screen ends here.
+        self.controls.jobs.stop_all();
+        if let Some((number, end)) = self
+            .controls
+            .jobs
+            .release_stopped(&|entry| self.controls.log.record(entry))
+        {
+            self.notify_job(number, &end);
+        }
         if self.voice_status.is_active() {
             self.safety.stopping();
             self.controls.log.record(Entry::note("stopped by you"));
@@ -2084,7 +2185,7 @@ impl App {
                 };
                 AppendMenuW(menu, speak_state, SPEAK_REPLIES, w!("Speak replies"))?;
                 AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
-                let stop_state = if self.voice_status.is_active() {
+                let stop_state = if self.voice_status.is_active() || self.controls.jobs.busy() {
                     MF_STRING
                 } else {
                     MF_STRING | MF_GRAYED
@@ -2129,7 +2230,8 @@ impl App {
             match id {
                 TALK if self.mic.is_open() => self.close_mic(),
                 TALK => self.start_voice(HoldMode::Button),
-                RUN => self.submit_typed(),
+                RUN => self.submit_typed(false),
+                RUN_BACKGROUND => self.submit_typed(true),
                 STOP => self.stop_command(),
                 ACTIVITY_LOG => self.open_activity_log(),
                 PREVIEW_FIRST => self.preview_first = !self.preview_first,
@@ -2839,6 +2941,21 @@ unsafe extern "system" fn stop_key_hook(code: i32, wparam: WPARAM, lparam: LPARA
     }
 }
 
+/// Copy `text` into a fixed wide buffer, cut to fit and always ended with a nul.
+fn fill_wide(buffer: &mut [u16], text: &str) {
+    let room = buffer.len().saturating_sub(1);
+    let mut length = 0;
+    for unit in text.encode_utf16().take(room) {
+        buffer[length] = unit;
+        length += 1;
+    }
+    // Do not end on half of a surrogate pair.
+    if length > 0 && (0xD800..0xDC00).contains(&buffer[length - 1]) {
+        length -= 1;
+    }
+    buffer[length..].fill(0);
+}
+
 fn post_worker_event(hwnd_raw: usize) {
     unsafe {
         let _ = PostMessageW(
@@ -3257,6 +3374,7 @@ fn pending_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use howlpc::planner as planner_model;
 
     /// The Esc-twice hook reads process-wide state, so the tests that use it run one
     /// at a time.
@@ -3520,6 +3638,263 @@ mod tests {
             assert!(command_hidden);
             Ok(())
         }
+    }
+
+    /// A Windows Forms window with one text box, run in its own process. Each change
+    /// to the box's text is written to `HOWL_FIXTURE_OUT`, so the test can read it
+    /// without touching the window.
+    const JOB_FIXTURE: &str = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$form = New-Object Windows.Forms.Form
+$form.Text = 'Howl Jr job fixture'
+$form.Width = 400
+$form.Height = 160
+$edit = New-Object Windows.Forms.TextBox
+$edit.AccessibleName = 'Customer name'
+$edit.Dock = 'Top'
+$edit.Add_TextChanged({ Set-Content -LiteralPath $env:HOWL_FIXTURE_OUT -Value $edit.Text -NoNewline })
+$form.Controls.Add($edit)
+[Windows.Forms.Application]::Run($form)
+"#;
+
+    /// Types the goal's name into the first text box the planner lists, then says done.
+    struct FillFirstEdit {
+        turn: usize,
+    }
+
+    impl planner_model::Model for FillFirstEdit {
+        fn reply<'a>(
+            &'a mut self,
+            prompt: &planner_model::Prompt,
+        ) -> Box<dyn Iterator<Item = std::result::Result<String, planner_model::ModelError>> + 'a>
+        {
+            self.turn += 1;
+            let edit = prompt.user.lines().find_map(|row| {
+                let mut cells = row.split('|');
+                let id = cells.next()?.trim().parse::<u32>().ok()?;
+                (cells.next()? == "edit").then_some(id)
+            });
+            let reply = match edit {
+                Some(id) if self.turn == 1 => format!(
+                    "{{\"step\":1,\"goal\":\"Customer name is Asha Rao\"}}\n{{\"act\":1,\"step\":1,\"do\":\"type\",\"control\":{id},\"text\":\"Asha Rao\"}}\n{{\"done\":\"Filled in.\"}}\n"
+                ),
+                Some(_) => "{\"done\":\"Filled in.\"}\n".to_owned(),
+                None => "{\"ask\":\"No text box listed.\"}\n".to_owned(),
+            };
+            Box::new(std::iter::once(Ok(reply)))
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn a_background_job_sets_text_in_a_window_while_another_window_keeps_the_focus() -> Result<()> {
+        use crate::jobs::{EndKind, JobPeople, run_job};
+        use std::process::{Command, Stdio};
+
+        let out = env::temp_dir().join(format!("howl-jr-fixture-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&out);
+        /// Closes the fixture however the test ends.
+        struct Fixture(std::process::Child);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let fixture = Fixture(
+            Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-STA",
+                    "-Command",
+                    JOB_FIXTURE,
+                ])
+                .env("HOWL_FIXTURE_OUT", &out)
+                .stdout(Stdio::null())
+                .spawn()
+                .expect("launch the Windows Forms fixture"),
+        );
+        let started = Instant::now();
+        let form = loop {
+            let found = unsafe { FindWindowW(None, w!("Howl Jr job fixture")) };
+            if let Ok(form) = found
+                && !form.is_invalid()
+            {
+                break form;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "the fixture window opens"
+            );
+            thread::sleep(Duration::from_millis(100));
+        };
+        // The form exists before it is shown, and showing it activates it. Wait for that
+        // to settle so the window below is in front before the job starts, not after.
+        while !unsafe { IsWindowVisible(form) }.as_bool() {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "the fixture window shows"
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+        thread::sleep(Duration::from_millis(500));
+        unsafe {
+            let instance = HINSTANCE(GetModuleHandleW(None)?.0);
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(plain_window),
+                hInstance: instance,
+                lpszClassName: w!("HowlPCJobFocusTest"),
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&class), 0);
+            let other = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class.lpszClassName,
+                w!("The window the user works in"),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                500,
+                100,
+                400,
+                300,
+                None,
+                None,
+                Some(instance),
+                None,
+            )?;
+            bring_to_front(other);
+            thread::sleep(Duration::from_millis(300));
+            assert_eq!(
+                GetForegroundWindow(),
+                other,
+                "the window the user works in is in front before the job starts"
+            );
+
+            let target = TargetWindow {
+                hwnd: form.0 as isize,
+                title: "Howl Jr job fixture".into(),
+            };
+            let mut desk = planner::LiveDesk::for_target(&target).expect("read the fixture window");
+            let mut questions = Vec::new();
+            let end = run_job(
+                1,
+                "fill in the customer name Asha Rao",
+                &mut FillFirstEdit { turn: 0 },
+                &mut desk,
+                JobPeople {
+                    ask: &mut |question, _reason| {
+                        questions.push(question.to_owned());
+                        None
+                    },
+                    log: &|_| {},
+                    stopped: &|| false,
+                    model_on: &|| true,
+                },
+                &howlpc::planner::SystemClock::default(),
+                Duration::from_millis(750),
+            );
+            let front = GetForegroundWindow();
+            let front_title = window_text(front);
+            let typed = std::fs::read_to_string(&out).unwrap_or_default();
+
+            DestroyWindow(other)?;
+            UnregisterClassW(class.lpszClassName, Some(instance))?;
+            drop(fixture);
+            let _ = std::fs::remove_file(&out);
+
+            assert!(questions.is_empty(), "{questions:?}");
+            assert_eq!(end.kind, EndKind::Finished, "{}", end.message);
+            assert_eq!(typed, "Asha Rao", "the job set the text in its window");
+            assert_eq!(
+                front, other,
+                "the window the user works in kept the focus, but {front_title:?} has it"
+            );
+            Ok(())
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn a_job_question_opens_without_taking_the_focus_and_stop_closes_it() -> Result<()> {
+        use crate::safety_controls::StopCheck;
+        use std::sync::{Arc, atomic::AtomicBool};
+
+        unsafe {
+            let instance = HINSTANCE(GetModuleHandleW(None)?.0);
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(plain_window),
+                hInstance: instance,
+                lpszClassName: w!("HowlPCJobQuestionFocusTest"),
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&class), 0);
+            let other = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class.lpszClassName,
+                w!("The window the user types in"),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                500,
+                100,
+                400,
+                300,
+                None,
+                None,
+                Some(instance),
+                None,
+            )?;
+            bring_to_front(other);
+            thread::sleep(Duration::from_millis(300));
+            assert_eq!(GetForegroundWindow(), other, "the test window is in front");
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let asking = {
+                let stop = StopCheck::job(stop.clone());
+                thread::spawn(move || {
+                    safety::ask_without_focus(
+                        "Howl Jr job 1 (\"test\") wants to press Send. Run this step?",
+                        CONFIRM_TIMEOUT,
+                        &stop,
+                    )
+                })
+            };
+            let started = Instant::now();
+            let question = loop {
+                if let Ok(found) = FindWindowW(w!("HowlPCJobQuestion"), None)
+                    && !found.is_invalid()
+                    && IsWindowVisible(found).as_bool()
+                {
+                    break found;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(10),
+                    "the question opens"
+                );
+                thread::sleep(Duration::from_millis(50));
+            };
+            thread::sleep(Duration::from_millis(300));
+            let front = GetForegroundWindow();
+            let front_title = window_text(front);
+            stop.store(true, Ordering::SeqCst);
+            let answer = asking.join().expect("the question's thread ends");
+            let closed = !IsWindow(Some(question)).as_bool();
+            let _ = DestroyWindow(other);
+            let _ = UnregisterClassW(class.lpszClassName, Some(instance));
+
+            assert_eq!(
+                front, other,
+                "the question left the focus where it was, but {front_title:?} has it"
+            );
+            assert_eq!(answer, Answer::Stopped);
+            assert!(closed, "Stop closed the question");
+
+            let quiet = StopCheck::job(Arc::new(AtomicBool::new(false)));
+            assert_eq!(
+                safety::ask_without_focus("Nobody answers this.", Duration::from_secs(1), &quiet),
+                Answer::TimedOut,
+                "an unanswered question is a no"
+            );
+        }
+        Ok(())
     }
 
     #[test]

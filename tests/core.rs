@@ -525,6 +525,9 @@ mod dialog_window {
         pub in_dialog: bool,
         /// The click lands but the executor times out waiting on the modal dialog.
         pub invoke_times_out: bool,
+        /// The executor sends nothing because the click needs the screen, while a
+        /// dialog of the same process opens anyway.
+        pub needs_foreground: bool,
         opening: bool,
         pending: VecDeque<UiEvent>,
         pub calls: Calls,
@@ -535,6 +538,7 @@ mod dialog_window {
             Self {
                 in_dialog: false,
                 invoke_times_out: false,
+                needs_foreground: false,
                 opening: false,
                 pending: VecDeque::new(),
                 calls: Calls::default(),
@@ -606,6 +610,9 @@ mod dialog_window {
                 .ok_or(ActionError::StaleTarget)?;
             self.call(format!("execute {name}"));
             self.opening = !self.in_dialog && name == "Clean up";
+            if self.needs_foreground {
+                return Err(ActionError::NeedsForeground);
+            }
             if self.invoke_times_out {
                 return Err(ActionError::Unavailable);
             }
@@ -813,6 +820,36 @@ fn a_click_that_times_out_on_the_modal_dialog_it_opened_still_follows_it() {
         StepOutcome::ActionFailed(ActionError::Unavailable)
     );
     assert_eq!(failed.dialog, None);
+}
+
+/// An action that sent nothing never counts as done, even when a dialog of the same
+/// process opens meanwhile.
+#[test]
+fn an_action_that_needs_the_screen_fails_even_when_a_dialog_opens() {
+    use dialog_window::CleanUpWindow;
+    use howlpc::core::contract::{InstructionLoop, NoOperator, Settings, Step};
+
+    let resolver = SpeechResolver::default();
+    let mut window = CleanUpWindow::new();
+    window.needs_foreground = true;
+    let report = InstructionLoop {
+        scope: &mut window,
+        safety: &FixedPolicy,
+        verifier: &mut EventVerifier,
+        operator: &mut NoOperator,
+        settings: Settings {
+            route: Route::BackgroundOnly,
+            confirm_live: false,
+            timeout: TIMEOUT,
+        },
+    }
+    .run(Step::command("click Clean up", &resolver));
+    assert_eq!(
+        report.outcome,
+        StepOutcome::ActionFailed(ActionError::NeedsForeground)
+    );
+    assert_eq!(report.dialog, None);
+    assert!(!window.in_dialog, "the dialog was not followed");
 }
 
 /// A field that fills in while its typing is outlined. The overwrite question that
