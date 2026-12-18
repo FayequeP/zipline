@@ -78,7 +78,10 @@ pub(super) enum JobEvent {
         ask: planner::Ask,
         stop: StopCheck,
     },
-    /// The job finished, failed, stopped, or paused needing the user's screen.
+    /// The job took a step or its question opened or closed: the job list changed.
+    Changed,
+    /// The job finished, failed, stopped, reached a limit, or paused needing the
+    /// user's screen.
     Ended { number: u64, end: JobEnd },
 }
 
@@ -425,7 +428,11 @@ fn start_job(
     let job_goal = goal.to_owned();
     let job_controls = controls.clone();
     let asks = notify.clone();
+    let changes = notify.clone();
     let ends = notify.clone();
+    // Read when the job starts, so a limit edited in the settings file counts for the
+    // next job without a restart.
+    let limits = crate::settings::Settings::load().job_limits;
     let started = controls.jobs.start(
         goal,
         move |context| {
@@ -441,12 +448,15 @@ fn start_job(
                 planner::ask_text_on_ui(&post, &stopped, question.to_owned(), reason)
             };
             planner::run_background(
-                context.number,
+                context,
                 &job_goal,
                 &target,
                 &mut ask,
                 &|entry| job_controls.log.record(entry),
-                &stopped,
+                limits,
+                &|| {
+                    changes(JobEvent::Changed);
+                },
             )
         },
         {

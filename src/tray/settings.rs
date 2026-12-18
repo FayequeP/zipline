@@ -1,5 +1,6 @@
 //! The tray's saved settings, kept per user in `%LOCALAPPDATA%\HowlPC\settings.json`.
 
+use crate::jobs::JobLimits;
 use serde::{Deserialize, Serialize};
 use std::{
     env, fs, io,
@@ -13,6 +14,8 @@ use std::{
 pub struct Settings {
     /// The hands-free microphone is available to a tap of the shortcut.
     pub hands_free: bool,
+    /// How many steps and minutes a Howl Jr job may take before it stops on its own.
+    pub job_limits: JobLimits,
 }
 
 impl Settings {
@@ -79,10 +82,79 @@ mod tests {
     #[test]
     fn hands_free_mic_is_remembered() {
         let path = scratch();
-        let settings = Settings { hands_free: true };
+        let settings = Settings {
+            hands_free: true,
+            ..Settings::default()
+        };
         settings.save_at(&path).unwrap();
         assert_eq!(Settings::load_at(&path), settings);
         fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn job_limits_have_defaults_and_are_remembered_and_brought_into_range() {
+        let older = scratch();
+        fs::write(&older, r#"{"hands_free":true}"#).unwrap();
+        assert_eq!(Settings::load_at(&older).job_limits, JobLimits::default());
+        fs::remove_file(&older).unwrap();
+
+        let cases: &[(&str, JobLimits, JobLimits)] = &[
+            (
+                "saved limits",
+                JobLimits {
+                    steps: 12,
+                    minutes: 3,
+                },
+                JobLimits {
+                    steps: 12,
+                    minutes: 3,
+                },
+            ),
+            (
+                "zero never lifts a limit",
+                JobLimits {
+                    steps: 0,
+                    minutes: 0,
+                },
+                JobLimits {
+                    steps: 1,
+                    minutes: 1,
+                },
+            ),
+            (
+                "too high",
+                JobLimits {
+                    steps: u32::MAX,
+                    minutes: u32::MAX,
+                },
+                JobLimits {
+                    steps: 200,
+                    minutes: 120,
+                },
+            ),
+        ];
+        for (case, saved, used) in cases {
+            let path = scratch();
+            let settings = Settings {
+                job_limits: *saved,
+                ..Settings::default()
+            };
+            settings.save_at(&path).unwrap();
+            let loaded = Settings::load_at(&path);
+            assert_eq!(loaded.job_limits, *saved, "{case}: kept as written");
+            assert_eq!(loaded.job_limits.bounded(), *used, "{case}");
+            fs::remove_file(&path).unwrap();
+        }
+        let partial = scratch();
+        fs::write(&partial, r#"{"job_limits":{"steps":5}}"#).unwrap();
+        assert_eq!(
+            Settings::load_at(&partial).job_limits,
+            JobLimits {
+                steps: 5,
+                minutes: JobLimits::default().minutes
+            }
+        );
+        fs::remove_file(&partial).unwrap();
     }
 
     #[test]

@@ -90,7 +90,7 @@ use windows::{
             WindowsAndMessaging::*,
         },
     },
-    core::{Error, PCWSTR, Result, w},
+    core::{Error, HSTRING, PCWSTR, Result, w},
 };
 
 const INSTANCE_NAME: &str = "Local\\HowlPC.Tray";
@@ -157,6 +157,7 @@ const ACTIVITY_LOG: usize = 112;
 const CLEAR_LOG: usize = 113;
 const PREVIEW_FIRST: usize = 114;
 const RUN_BACKGROUND: usize = 116;
+const STOP_JOB: usize = 117;
 const DRIVE_MODE: usize = 115;
 const SPEAK_REPLIES: usize = 120;
 const OPEN_MIC: usize = 135;
@@ -396,6 +397,8 @@ struct App {
     speech: ReplyVoice,
     /// Whether a reply may still be playing, so Esc twice stays watched.
     speech_window: SpeakingWindow,
+    /// The Howl Jr job the open tray menu lists, which its Stop item stops.
+    menu_job: Option<u64>,
     /// What the microphone must not hear: Howl's own reply, until it really ends.
     reply_mute: ReplyMute,
     /// Where the spoken-replies switch is saved.
@@ -699,6 +702,7 @@ impl App {
                 pause_hold: PauseHold::default(),
                 correction_capture: None,
                 stop_keys: None,
+                menu_job: None,
                 asking: false,
                 safety: SafetyControls::new(command, STOP_EVENT, controls.clone()),
                 controls,
@@ -1593,9 +1597,47 @@ impl App {
                             ask.answer(answer);
                         });
                 }
+                JobEvent::Changed => {}
                 JobEvent::Ended { number, end } => self.notify_job(number, &end),
             }
         }
+        self.jobs_changed();
+    }
+
+    /// The job list changed: show it in the tray's tip, and watch Esc twice while a job
+    /// runs or is paused, since Stop ends it too.
+    fn jobs_changed(&mut self) {
+        self.refresh_tip();
+        self.render_voice_status();
+    }
+
+    /// The tray's tip: whether the microphone is open, then each Howl Jr job.
+    fn refresh_tip(&mut self) {
+        let mut tip = self.mic.tooltip(self.hotkey).to_owned();
+        for row in self.controls.jobs.list(Instant::now()) {
+            tip.push('\n');
+            tip.push_str(&row.tip_text());
+        }
+        self.set_tray_tip(&tip);
+    }
+
+    /// The tray menu's Stop item for one job: end that job alone. A running job reports
+    /// its own end; a job paused for the screen ends here.
+    fn stop_job(&mut self) {
+        let Some(number) = self.menu_job.take() else {
+            return;
+        };
+        if !self.controls.jobs.stop(number) {
+            return;
+        }
+        if let Some((number, end)) = self
+            .controls
+            .jobs
+            .release_stopped(&|entry| self.controls.log.record(entry))
+        {
+            self.notify_job(number, &end);
+        }
+        self.jobs_changed();
     }
 
     /// Show how a background job ended in a notification from the tray icon.
@@ -1651,6 +1693,7 @@ impl App {
         {
             self.notify_job(number, &end);
         }
+        self.jobs_changed();
         if self.voice_status.is_active() {
             self.safety.stopping();
             self.controls.log.record(Entry::note("stopped by you"));
@@ -1861,7 +1904,8 @@ impl App {
         let stop_applies = self.voice_status.stop_applies(self.asking);
         self.set_stop_keys(
             self.mic.watches_stop(stop_applies)
-                || reply_speech::watches_stop(&self.speech_window, stop_applies, Instant::now()),
+                || reply_speech::watches_stop(&self.speech_window, stop_applies, Instant::now())
+                || self.controls.jobs.busy(),
         );
         self.safety.sync(
             stop_applies,
@@ -2049,7 +2093,7 @@ impl App {
 
     /// The open microphone changed: say so in the tray, and listen accordingly.
     fn mic_changed(&mut self) {
-        self.set_tray_tip(self.mic.tooltip(self.hotkey));
+        self.refresh_tip();
         if self.mic.is_open() {
             if self.overlay.is_none() {
                 self.overlay = WindowsOverlay::new().ok();
@@ -2069,7 +2113,7 @@ impl App {
     }
 
     /// The stop keys are watched only while a command is listening or running, or its step
-    /// question is open.
+    /// question is open, a reply may play, or a Howl Jr job runs or is paused.
     fn set_stop_keys(&mut self, wanted: bool) {
         if wanted != self.stop_keys.is_some() {
             self.stop_keys = wanted
@@ -2185,12 +2229,32 @@ impl App {
                 };
                 AppendMenuW(menu, speak_state, SPEAK_REPLIES, w!("Speak replies"))?;
                 AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
-                let stop_state = if self.voice_status.is_active() || self.controls.jobs.busy() {
+                // Each Howl Jr job, with an item that stops it alone.
+                let jobs = self.controls.jobs.list(Instant::now());
+                self.menu_job = jobs.first().map(|row| row.number);
+                for row in &jobs {
+                    let text = HSTRING::from(row.menu_text());
+                    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &text)?;
+                    let stop = HSTRING::from(crate::jobs::stop_label(row.number));
+                    let stop_state = if row.state == crate::jobs::JobState::Stopping {
+                        MF_STRING | MF_GRAYED
+                    } else {
+                        MF_STRING
+                    };
+                    AppendMenuW(menu, stop_state, STOP_JOB, &stop)?;
+                }
+                let stop_state = if self.voice_status.is_active() || !jobs.is_empty() {
                     MF_STRING
                 } else {
                     MF_STRING | MF_GRAYED
                 };
-                AppendMenuW(menu, stop_state, STOP, w!("Stop current command"))?;
+                // The existing Stop ends the foreground command and every job.
+                let stop_text = if jobs.is_empty() {
+                    w!("Stop current command")
+                } else {
+                    w!("Stop everything")
+                };
+                AppendMenuW(menu, stop_state, STOP, stop_text)?;
                 AppendMenuW(menu, MF_STRING, ACTIVITY_LOG, w!("Activity log"))?;
                 AppendMenuW(menu, MF_STRING, CLEAR_LOG, w!("Clear activity log..."))?;
                 AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
@@ -2233,11 +2297,15 @@ impl App {
                 RUN => self.submit_typed(false),
                 RUN_BACKGROUND => self.submit_typed(true),
                 STOP => self.stop_command(),
+                STOP_JOB => self.stop_job(),
                 ACTIVITY_LOG => self.open_activity_log(),
                 PREVIEW_FIRST => self.preview_first = !self.preview_first,
                 DRIVE_MODE => self.drive_mode = !self.drive_mode,
                 OPEN_MIC => {
                     self.mic.set_enabled(!self.mic.enabled());
+                    // Read the file again first, so limits edited in it since start
+                    // are kept.
+                    self.settings = Settings::load();
                     self.settings.hands_free = self.mic.enabled();
                     self.settings.save();
                     self.mic_changed();
@@ -3286,11 +3354,25 @@ unsafe fn set_text(window: HWND, value: &str) {
 /// Sets the tray's tooltip, keeping the icon, callback and version flags: after
 /// Explorer restarts, the icon is re-added from this same struct.
 fn set_tip(tray: &mut NOTIFYICONDATAW, tip: &str) {
-    let text = wide(tip);
     tray.szTip = [0; 128];
-    let len = text.len().min(tray.szTip.len());
-    tray.szTip[..len].copy_from_slice(&text[..len]);
+    let text = tip_units(tip, tray.szTip.len() - 1);
+    tray.szTip[..text.len()].copy_from_slice(&text);
     tray.uFlags |= NIF_TIP | NIF_SHOWTIP;
+}
+
+/// `tip` in UTF-16 within `room` units, cut only between characters, so a long tip
+/// keeps the field's closing zero and never ends in half a character.
+fn tip_units(tip: &str, room: usize) -> Vec<u16> {
+    let mut units = Vec::with_capacity(room);
+    let mut buffer = [0; 2];
+    for c in tip.chars() {
+        let encoded = c.encode_utf16(&mut buffer);
+        if units.len() + encoded.len() > room {
+            break;
+        }
+        units.extend_from_slice(encoded);
+    }
+    units
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -3382,6 +3464,27 @@ mod tests {
 
     fn stop_test() -> std::sync::MutexGuard<'static, ()> {
         STOP_TEST.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[test]
+    fn a_tip_too_long_for_the_tray_is_cut_between_characters_and_keeps_its_end_zero() {
+        let room = 127;
+        let short = "Howl is listening\nHowl Jr job 1: running, 2 steps";
+        assert_eq!(
+            tip_units(short, room),
+            short.encode_utf16().collect::<Vec<_>>()
+        );
+        let long = "a".repeat(200);
+        assert_eq!(tip_units(&long, room).len(), room);
+        // An emoji takes two units: one that would end half-way is left out.
+        let edge = format!("{}\u{1F43A}", "a".repeat(126));
+        assert_eq!(
+            tip_units(&edge, room),
+            "a".repeat(126).encode_utf16().collect::<Vec<_>>()
+        );
+        let mut tray = NOTIFYICONDATAW::default();
+        set_tip(&mut tray, &long);
+        assert_eq!(tray.szTip[127], 0);
     }
 
     #[test]
@@ -3688,7 +3791,7 @@ $form.Controls.Add($edit)
     #[test]
     #[ignore = "requires an interactive Windows desktop"]
     fn a_background_job_sets_text_in_a_window_while_another_window_keeps_the_focus() -> Result<()> {
-        use crate::jobs::{EndKind, JobPeople, run_job};
+        use crate::jobs::{EndKind, JobLimits, JobPeople, Progress, run_job};
         use std::process::{Command, Stdio};
 
         let out = env::temp_dir().join(format!("howl-jr-fixture-{}.txt", std::process::id()));
@@ -3789,6 +3892,9 @@ $form.Controls.Add($edit)
                     log: &|_| {},
                     stopped: &|| false,
                     model_on: &|| true,
+                    limits: JobLimits::default(),
+                    progress: &Progress::default(),
+                    changed: &|| {},
                 },
                 &howlpc::planner::SystemClock::default(),
                 Duration::from_millis(750),

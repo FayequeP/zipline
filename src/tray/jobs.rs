@@ -5,6 +5,10 @@
 //! or clipboard, and refuses app launches and key presses. A step that needs the
 //! screen pauses the job instead. Questions, the cloud-model check and the activity
 //! log's masking are the planner's own, so a job asks what a foreground task asks.
+//!
+//! The user stays in charge: [`Jobs::list`] shows each job in the tray, [`Jobs::stop`]
+//! ends one job, the existing Stop ends every job with the foreground command, and a
+//! job ends on its own once it reaches its [`JobLimits`].
 
 use crate::{
     activity_log::{Answer, Entry, Typed},
@@ -20,18 +24,20 @@ use howlpc::{
         open::Opening,
     },
     core::contract::{Proceed, Report, Scope, StepOutcome},
-    planner::{Clock, Model, Point, Pointer},
+    planner::{Clock, Limits, Model, Point, Pointer},
     skills::task::WindowView,
     uia::contract::{Bounds, Element, ElementRef, Snapshot, UiEvent, UiEvents, UiReader},
     vision::Frame,
 };
+use serde::{Deserialize, Serialize};
 use std::{
+    cell::Cell,
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// How much of a goal a question or a refusal quotes.
@@ -300,12 +306,31 @@ pub fn job_question(goal: &str, question: &Question) -> String {
 /// to the activity log, labelled with the job.
 struct JobPresenter<'a> {
     log: &'a dyn Fn(Entry),
+    /// Whether the job may not go on: the user stopped it or its time is up.
     stopped: &'a dyn Fn() -> bool,
+    /// Whether the job may take no further step: [`JobPresenter::stopped`], or its
+    /// step limit is reached.
+    no_more_steps: &'a dyn Fn() -> bool,
+    progress: &'a Progress,
+    changed: &'a dyn Fn(),
+}
+
+impl JobPresenter<'_> {
+    /// Count a step that was done; one that failed, was refused or stopped ran nothing
+    /// the user would count.
+    fn stepped(&self, report: &Report) {
+        if matches!(report.outcome, StepOutcome::Completed(_)) {
+            self.progress.step();
+        }
+        (self.changed)();
+    }
 }
 
 impl Presenter for JobPresenter<'_> {
+    // Checked right before each action, after the model's reply, any question and any
+    // verification, so nothing that arrives after a stop or a limit runs a step.
     fn about_to_act(&mut self, _preview: &Preview) -> Proceed {
-        if (self.stopped)() {
+        if (self.no_more_steps)() {
             Proceed::Stop
         } else {
             Proceed::Act
@@ -316,6 +341,7 @@ impl Presenter for JobPresenter<'_> {
     // earlier step typed.
     fn step_done(&mut self, clause: &str, report: &Report, typed: &Typed) {
         (self.log)(Entry::step_after(clause, report, typed));
+        self.stepped(report);
     }
 
     fn step_done_naming(&mut self, clause: &str, report: &Report, control: &str) {
@@ -324,6 +350,7 @@ impl Presenter for JobPresenter<'_> {
             control: control.to_owned(),
             ..Entry::step(clause, report)
         });
+        self.stepped(report);
     }
 
     fn stopped(&self) -> bool {
@@ -342,6 +369,8 @@ pub enum EndKind {
     /// Paused before a step that needs the pointer, keyboard, focus or clipboard.
     NeedsScreen,
     StoppedByYou,
+    /// Stopped on its own on reaching its step or time limit.
+    LimitReached,
     /// Stopped on its own, such as after a declined question.
     Stopped,
     DidNotFinish,
@@ -354,6 +383,7 @@ impl EndKind {
             EndKind::Finished => "finished",
             EndKind::NeedsScreen => "paused, needs your screen",
             EndKind::StoppedByYou => "stopped by you",
+            EndKind::LimitReached => "stopped: limit reached",
             EndKind::Stopped => "stopped",
             EndKind::DidNotFinish => "did not finish",
         }
@@ -385,12 +415,109 @@ pub struct JobPeople<'a> {
     pub ask: &'a mut dyn FnMut(&str, &'static str) -> Option<Answer>,
     /// Writes an activity-log entry; the job labels each one first.
     pub log: &'a dyn Fn(Entry),
+    /// Whether the user stopped the job.
     pub stopped: &'a dyn Fn() -> bool,
     pub model_on: &'a dyn Fn() -> bool,
+    pub limits: JobLimits,
+    /// Where the job counts its steps and shows that it waits for an answer.
+    pub progress: &'a Progress,
+    /// Told after each step and each question, so the tray's job list can update.
+    pub changed: &'a dyn Fn(),
 }
 
-/// Work on `goal` as Howl Jr job `number` until it is done, pauses or stops. Every
-/// action goes through [`Background`].
+/// How far one job may go before it ends on its own. The tray reads them from its
+/// settings file; a value out of range is brought into range, so no setting lifts the
+/// limits altogether.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct JobLimits {
+    /// Steps a job may take.
+    pub steps: u32,
+    /// Minutes a job may run, from its start.
+    pub minutes: u32,
+}
+
+impl Default for JobLimits {
+    fn default() -> Self {
+        Self {
+            steps: 30,
+            minutes: 10,
+        }
+    }
+}
+
+/// The highest limits a setting can raise a job to.
+const MOST_STEPS: u32 = 200;
+const MOST_MINUTES: u32 = 120;
+
+impl JobLimits {
+    /// These limits within 1 to the most a setting allows: zero never means no limit.
+    pub fn bounded(self) -> Self {
+        Self {
+            steps: self.steps.clamp(1, MOST_STEPS),
+            minutes: self.minutes.clamp(1, MOST_MINUTES),
+        }
+    }
+
+    /// How long a job may run.
+    pub fn time(self) -> Duration {
+        Duration::from_secs(u64::from(self.bounded().minutes) * 60)
+    }
+
+    /// The planner's own limits for a job's task: its time, plan steps and tries reach
+    /// at least as far as the job's, so the job's limits are the ones that end it. The
+    /// planner's limits on replies and repeats still end a job that keeps failing.
+    fn for_planner(self) -> Limits {
+        let planner = Limits::default();
+        // One more than the job's limit, so the planner takes the step past it and the
+        // job's own check ends the job before that step runs.
+        let steps = self.bounded().steps as usize + 1;
+        Limits {
+            max_time: self.time().max(planner.max_time),
+            max_steps: planner.max_steps.max(steps),
+            max_actions: planner.max_actions.max(steps),
+            ..planner
+        }
+    }
+}
+
+/// Which limit ended a job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Limit {
+    Steps,
+    Time,
+}
+
+/// What a job has done so far, shared with the tray's job list.
+#[derive(Debug, Default)]
+pub struct Progress {
+    steps: AtomicU32,
+    asking: AtomicBool,
+}
+
+impl Progress {
+    /// Steps the job has taken.
+    pub fn steps(&self) -> u32 {
+        self.steps.load(Ordering::SeqCst)
+    }
+
+    /// Whether the job waits for the user's answer to its question.
+    pub fn asking(&self) -> bool {
+        self.asking.load(Ordering::SeqCst)
+    }
+
+    fn step(&self) {
+        self.steps.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn set_asking(&self, asking: bool) {
+        self.asking.store(asking, Ordering::SeqCst);
+    }
+}
+
+/// Work on `goal` as Howl Jr job `number` until it is done, pauses, stops or reaches a
+/// limit. Every action goes through [`Background`]. `clock` reads the time since the
+/// job started, which the time limit counts.
 pub fn run_job(
     number: u64,
     goal: &str,
@@ -403,24 +530,62 @@ pub fn run_job(
     let JobPeople {
         ask,
         log,
-        stopped,
+        stopped: stopped_by_you,
         model_on,
+        limits,
+        progress,
+        changed,
     } = people;
+    let limits = limits.bounded();
     let log = |entry: Entry| log(entry.in_job(number));
     log(Entry::note("started"));
-    let mut presenter = JobPresenter { log: &log, stopped };
-    let mut ask = |question: &Question| ask(&job_question(goal, question), question.reason);
+    // The limit that ended the job, once one has: it stays reached.
+    let reached = Cell::new(None);
+    let reach = |limit| {
+        if reached.get().is_none() {
+            reached.set(Some(limit));
+        }
+        true
+    };
+    let time_up =
+        || reached.get().is_some() || (clock.now() >= limits.time() && reach(Limit::Time));
+    let stopped = || stopped_by_you() || time_up();
+    let no_more_steps = || stopped() || (progress.steps() >= limits.steps && reach(Limit::Steps));
+    let mut presenter = JobPresenter {
+        log: &log,
+        stopped: &stopped,
+        no_more_steps: &no_more_steps,
+        progress,
+        changed,
+    };
+    // A question is always about a step to come: none opens once the job may take no
+    // further step, and an answer that arrives after a stop or a limit counts as Stop.
+    let mut ask = |question: &Question| {
+        if no_more_steps() {
+            return Some(Answer::Stopped);
+        }
+        progress.set_asking(true);
+        changed();
+        let answer = ask(&job_question(goal, question), question.reason);
+        progress.set_asking(false);
+        changed();
+        if no_more_steps() {
+            Some(Answer::Stopped)
+        } else {
+            answer
+        }
+    };
     // Corrections the user types or says go to the foreground command, never to a job.
     let corrections = CorrectionLine::default();
     let ended = planner::run(
-        &mut planner::task(goal),
+        &mut planner::task_within(goal, limits.for_planner()),
         model,
         &mut Background::new(desk),
         People {
             presenter: &mut presenter,
             ask: &mut ask,
             log: &log,
-            stopped,
+            stopped: &stopped,
             model_on,
         },
         &mut corrections.clone(),
@@ -430,8 +595,10 @@ pub fn run_job(
     );
     let kind = if ended.needs_screen {
         EndKind::NeedsScreen
-    } else if stopped() {
+    } else if stopped_by_you() {
         EndKind::StoppedByYou
+    } else if reached.get().is_some() {
+        EndKind::LimitReached
     } else {
         match ended.result.outcome {
             StepOutcome::Completed(_) => EndKind::Finished,
@@ -439,7 +606,9 @@ pub fn run_job(
             _ => EndKind::DidNotFinish,
         }
     };
-    let message = if ended.asked {
+    let message = if let (EndKind::LimitReached, Some(limit)) = (kind, reached.get()) {
+        limit_message(limit, limits, progress.steps())
+    } else if ended.asked {
         format!(
             "{} Howl Jr cannot take an answer yet: start the job again with the answer in its goal.",
             planner::question_only(&ended.result.message)
@@ -454,10 +623,33 @@ pub fn run_job(
     JobEnd { kind, message }
 }
 
-/// What a job's body can see: its number, and whether the user stopped it.
+/// What a job that reached `limit` says: which limit, and how far it got.
+fn limit_message(limit: Limit, limits: JobLimits, steps: u32) -> String {
+    let reached = match limit {
+        Limit::Steps => format!("its limit of {}", count(limits.steps, "step")),
+        Limit::Time => format!("its limit of {}", count(limits.minutes, "minute")),
+    };
+    format!(
+        "Stopped: limit reached. The job reached {reached} after {} and took no further step. The limits are in Howl's settings.json.",
+        count(steps, "step")
+    )
+}
+
+/// `n` and `noun`, plural unless `n` is 1.
+fn count(n: u32, noun: &str) -> String {
+    if n == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{n} {noun}s")
+    }
+}
+
+/// What a job's body can see: its number, whether the user stopped it, and where it
+/// counts its progress.
 pub struct JobContext {
     pub number: u64,
     stop: Arc<AtomicBool>,
+    progress: Arc<Progress>,
 }
 
 impl JobContext {
@@ -469,6 +661,10 @@ impl JobContext {
     pub fn stop(&self) -> Arc<AtomicBool> {
         self.stop.clone()
     }
+
+    pub fn progress(&self) -> &Progress {
+        &self.progress
+    }
 }
 
 struct Slot {
@@ -476,7 +672,87 @@ struct Slot {
     goal: String,
     paused: bool,
     stop: Arc<AtomicBool>,
+    started: Instant,
+    progress: Arc<Progress>,
 }
+
+/// Where a job stands, as the tray's job list shows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobState {
+    Running,
+    /// Its question is open.
+    Asking,
+    /// Paused before a step that needs the user's screen.
+    NeedsScreen,
+    /// Stopped, and ending at its next check.
+    Stopping,
+}
+
+impl JobState {
+    pub fn words(self) -> &'static str {
+        match self {
+            JobState::Running => "running",
+            JobState::Asking => "waiting for your answer",
+            JobState::NeedsScreen => EndKind::NeedsScreen.words(),
+            JobState::Stopping => "stopping",
+        }
+    }
+}
+
+/// One job in the tray's list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobRow {
+    pub number: u64,
+    /// The goal, shortened to fit a menu.
+    pub goal: String,
+    pub state: JobState,
+    pub steps: u32,
+    pub elapsed: Duration,
+}
+
+impl JobRow {
+    /// The row as one line: the job, its goal, state, steps and time.
+    pub fn text(&self) -> String {
+        format!(
+            "Howl Jr job {}: \"{}\" - {}, {}, {}",
+            self.number,
+            self.goal,
+            self.state.words(),
+            count(self.steps, "step"),
+            elapsed_words(self.elapsed)
+        )
+    }
+
+    /// The row for the tray icon's tip, which has little room and updates only after a
+    /// step or a question: the job, its state and steps, without its goal or time.
+    pub fn tip_text(&self) -> String {
+        format!(
+            "Howl Jr job {}: {}, {}",
+            self.number,
+            self.state.words(),
+            count(self.steps, "step")
+        )
+    }
+
+    /// [`JobRow::text`] for a menu, where `&` marks a shortcut key, so a goal's own `&`
+    /// is doubled to show as itself.
+    pub fn menu_text(&self) -> String {
+        self.text().replace('&', "&&")
+    }
+}
+
+/// Time as a list shows it: seconds under a minute, then whole minutes.
+fn elapsed_words(elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs();
+    if seconds < 60 {
+        format!("{seconds} s")
+    } else {
+        format!("{} min", seconds / 60)
+    }
+}
+
+/// How much of a goal the job list quotes.
+const ROW_GOAL_LIMIT: usize = 40;
 
 #[derive(Default)]
 struct Shared {
@@ -510,15 +786,22 @@ impl Jobs {
         shared.last += 1;
         let number = shared.last;
         let stop = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(Progress::default());
         shared.slot = Some(Slot {
             number,
             goal: goal.to_owned(),
             paused: false,
             stop: stop.clone(),
+            started: Instant::now(),
+            progress: progress.clone(),
         });
         drop(shared);
         let jobs = self.clone();
-        let context = JobContext { number, stop };
+        let context = JobContext {
+            number,
+            stop,
+            progress,
+        };
         let started = thread::Builder::new()
             .name("howl-jr-job".into())
             .spawn(move || {
@@ -535,12 +818,49 @@ impl Jobs {
         }
     }
 
-    /// Stop the job, from wherever the stop arrives. A running job ends at its next step
-    /// and reports its end; a paused job ends at [`Jobs::release_stopped`].
+    /// Stop every job, from wherever the stop arrives. A running job ends at its next
+    /// check and reports its end; a paused job ends at [`Jobs::release_stopped`].
     pub fn stop_all(&self) {
         if let Some(slot) = &self.lock().slot {
             slot.stop.store(true, Ordering::SeqCst);
         }
+    }
+
+    /// Stop job `number` alone, as [`Jobs::stop_all`] stops it; the foreground command
+    /// carries on. `false` when that job has already ended, so a list that is out of
+    /// date never stops a newer job.
+    pub fn stop(&self, number: u64) -> bool {
+        match &self.lock().slot {
+            Some(slot) if slot.number == number => {
+                slot.stop.store(true, Ordering::SeqCst);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Each job with where it stands, `now`.
+    pub fn list(&self, now: Instant) -> Vec<JobRow> {
+        let shared = self.lock();
+        shared
+            .slot
+            .iter()
+            .map(|slot| JobRow {
+                number: slot.number,
+                goal: shell::brief(&slot.goal, ROW_GOAL_LIMIT),
+                state: if slot.stop.load(Ordering::SeqCst) {
+                    JobState::Stopping
+                } else if slot.paused {
+                    JobState::NeedsScreen
+                } else if slot.progress.asking() {
+                    JobState::Asking
+                } else {
+                    JobState::Running
+                },
+                steps: slot.progress.steps(),
+                elapsed: now.saturating_duration_since(slot.started),
+            })
+            .collect()
     }
 
     /// End a paused job that was stopped: log it and return its number and end so the
@@ -610,15 +930,22 @@ pub fn started_message(number: u64, goal: &str) -> String {
     )
 }
 
+/// The tray menu's item that stops job `number` alone.
+pub fn stop_label(number: u64) -> String {
+    format!("Stop Howl Jr job {number}")
+}
+
 fn busy_message(slot: &Slot) -> String {
     let goal = shell::brief(&slot.goal, GOAL_LIMIT);
     if slot.paused {
         format!(
-            "Howl Jr job \"{goal}\" is paused because it needs your screen. One background job runs at a time: choose \"Stop current command\" in the tray menu to end it, then start the new one."
+            "Howl Jr job \"{goal}\" is paused because it needs your screen. One background job runs at a time: choose \"{}\" in the tray menu to end it, then start the new one.",
+            stop_label(slot.number)
         )
     } else {
         format!(
-            "Howl Jr is already working on \"{goal}\". One background job runs at a time: wait for it to finish, or choose \"Stop current command\" in the tray menu to end it."
+            "Howl Jr is already working on \"{goal}\". One background job runs at a time: wait for it to finish, or choose \"{}\" in the tray menu to end it.",
+            stop_label(slot.number)
         )
     }
 }

@@ -51,8 +51,8 @@ voice CLI can also replay a saved multi-step skill.
   for a window. Those exist in the action layer (`DesktopExecutor` in
   `src/actions/`), which the tray's multi-step tasks use to press keys and
   open apps. Howl Jr jobs use neither.
-- Howl Jr jobs cannot be listed or stopped one by one, and have no step or
-  time limit; only one runs at a time.
+- Only one Howl Jr job runs at a time, and a job paused for your screen
+  cannot carry on from where it paused: stop it, then start it again.
 - No way to record a task from any shipped binary. Skill replay and the
   Explorer file commands exist only in the `howl.exe` voice CLI, not in the
   tray.
@@ -320,16 +320,31 @@ command runs while the job works.
   corner above the Stop bar without taking the focus, so you keep typing where
   you are and your own commands keep running. No answer within 30 seconds
   counts as no.
-- A notification from the tray icon says when a job finishes, stops, does not
-  finish or pauses. If the model asks you a question, the job ends with it:
-  start the job again with the answer in its goal.
+- A notification from the tray icon says when a job finishes, stops, reaches
+  a limit, does not finish or pauses. If the model asks you a question, the job
+  ends with it: start the job again with the answer in its goal.
+- The tray menu lists the job with its goal, whether it is running, waiting
+  for your answer or paused needing your screen, its steps and its time. The
+  tray icon's tip shows each job's number, state and steps, and updates after
+  each step and question.
+- **Stop Howl Jr job** in the tray menu ends that job alone; your own command
+  carries on. **Stop everything** in the menu, the Stop bar and Esc twice end
+  your command and the job together. Esc twice is watched while a job runs or
+  is paused, even when no command of yours is running. A stopped job stays
+  stopped: a model reply, a step's result or an answer that arrives after Stop
+  runs nothing and asks nothing.
+- A job stops on its own after 30 steps or 10 minutes, as "stopped: limit
+  reached". Change these in `job_limits` in
+  `%LOCALAPPDATA%\HowlPC\settings.json`, for example
+  `"job_limits": {"steps": 50, "minutes": 20}`; the next job uses them. A
+  limit can be 1 to 200 steps and 1 to 120 minutes.
 - One job runs at a time. Starting a second one is refused with a message and
-  the first carries on. **Stop current command** in the tray menu ends the
-  job, and so do the Stop bar and Esc twice while a command of your own is
-  running. A paused job keeps its place until you stop it.
+  the first carries on. A paused job keeps its place until you stop it.
 - Activity log lines for a job's steps start with "Howl Jr job" and its
   number, never its goal, and hide typed text like every other line, text an
-  earlier step typed included. The pause notification names its step the same
+  earlier step typed included. The last line for a job says how it ended:
+  finished, did not finish, stopped, stopped by you, stopped: limit reached or
+  paused needing your screen. The pause notification names its step the same
   way.
 - A job asks the model chosen in **Models...** on its own. With the local
   model it starts a second copy, which needs the free memory for it; without
