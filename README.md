@@ -66,6 +66,8 @@ voice CLI can also replay a saved multi-step skill.
   CI starts the tray only after installing it. One test in `src/tray/live.rs`
   runs the tray's command path against a real window in the `check` job. See
   [What CI checks](#what-ci-checks).
+- Nobody has listened to a spoken reply through real speakers. The `check` job
+  only has the system voice turn a reply into audio in memory.
 - No timing exists through the tray. The numbers under `benchmarks/` come
   from in-memory fixtures or adapter calls on a server VM; see
   [Benchmarks](#benchmarks).
@@ -129,7 +131,7 @@ there, and `howl-tray` only prints that it requires Windows.
 
 | Job | Runs on | What a green result means |
 | --- | --- | --- |
-| `check` | Windows | Formatting, Clippy and the workspace tests pass. Tests marked `#[ignore]` do not run: real keyboard input, live OCR, the real speech engine and the 20 browser workflows. |
+| `check` | Windows | Formatting, Clippy and the workspace tests pass; one of them has the system voice that speaks replies turn "Done." into audio in memory, not the speakers. Tests marked `#[ignore]` do not run: real keyboard input, live OCR, the real speech engine and the 20 browser workflows. |
 | `check-linux` | Linux | The same three commands pass for the portable code. |
 | `windows-tasks` | Windows | The live suite below passed, a guide's annotations let the mouse through and left the foreground window in front, and each annotated guide state of the overlay example changed the screen. Its `overlay-guide-screenshots` artifact holds the captures; nothing checks them by eye. |
 | `voice-capture-probe` | Windows | Only that the probe ran. It reports whether a tone played on the runner reaches Howl's microphone. It is not a voice test. |

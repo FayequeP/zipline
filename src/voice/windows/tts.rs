@@ -158,6 +158,63 @@ fn pump() {
 mod tests {
     use super::*;
     use std::time::Duration;
+    use windows::Win32::{
+        Foundation::HGLOBAL,
+        Media::{
+            Audio::{WAVE_FORMAT_PCM, WAVEFORMATEX},
+            Speech::{ISpStream, SpStream},
+        },
+        System::Com::{STREAM_SEEK_END, StructuredStorage::CreateStreamOnHGlobal},
+    };
+
+    /// SAPI's id for a wave stream described by a `WAVEFORMATEX`, `SPDFID_WaveFormatEx`
+    /// from sapi.h.
+    const WAVE_FORMAT_EX: GUID = GUID::from_u128(0xc31adbae_527f_4ff5_a230_f62bb61ff70c);
+
+    /// Speak `text` with the system voice into a stream in memory, never the speakers,
+    /// and return how many bytes of audio it wrote.
+    fn speak_into_memory(text: &str) -> windows::core::Result<u64> {
+        unsafe {
+            let voice: ISpVoice = CoCreateInstance(&SP_VOICE, None, CLSCTX_ALL)?;
+            let memory = CreateStreamOnHGlobal(HGLOBAL::default(), true)?;
+            let output: ISpStream = CoCreateInstance(&SpStream, None, CLSCTX_ALL)?;
+            // 16 kHz, 16-bit mono PCM: a format every SAPI voice can write.
+            let format = WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_PCM as u16,
+                nChannels: 1,
+                nSamplesPerSec: 16_000,
+                nAvgBytesPerSec: 32_000,
+                nBlockAlign: 2,
+                wBitsPerSample: 16,
+                cbSize: 0,
+            };
+            output.SetBaseStream(&memory, &WAVE_FORMAT_EX, &format)?;
+            voice.SetOutput(&output, false)?;
+            let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+            // No flags: speak synchronously, so the stream is complete on return.
+            voice.Speak(PCWSTR(text.as_ptr()), 0, None)?;
+            let mut written = 0u64;
+            memory.Seek(0, STREAM_SEEK_END, Some(&mut written))?;
+            Ok(written)
+        }
+    }
+
+    /// The same SAPI voice the tray speaks with turns a reply into audio. The audio
+    /// goes to memory, so the test makes no sound, and SAPI's own voices need no
+    /// network. Whether it is audible on real speakers is not checked here.
+    #[test]
+    fn the_system_voice_turns_a_reply_into_audio_in_memory() {
+        let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        assert!(initialized.is_ok(), "COM starts on the test thread");
+        let written = speak_into_memory("Done.");
+        unsafe { CoUninitialize() };
+        let written = written.expect("the system voice writes a reply to memory");
+        // "Done." lasts a fraction of a second: well over 1,000 samples at 16 kHz.
+        assert!(
+            written > 2_000,
+            "the reply is real audio, not {written} bytes"
+        );
+    }
 
     #[test]
     fn the_system_voice_takes_a_reply_and_a_stop() {
