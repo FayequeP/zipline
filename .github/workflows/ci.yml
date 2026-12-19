@@ -74,6 +74,8 @@ jobs:
         run: cargo test --locked --lib "overlay::windows::" -- --ignored --test-threads=1 --nocapture
       - name: Check window messages on an unlocked desktop
         run: cargo test --locked --lib window_message -- --ignored --test-threads=1 --nocapture
+      - name: Check foreground input needs a lease
+        run: cargo test --locked --lib send_input_requires_a_live_lease_and_produces_native_evidence -- --ignored --test-threads=1 --nocapture
       # Screenshots for a reviewer. Nobody has looked at them on a real desktop.
       - name: Capture the overlay example's annotated guide states
         shell: powershell

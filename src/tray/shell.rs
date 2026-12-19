@@ -4,7 +4,7 @@ use crate::{
 };
 use howlpc::{
     actions::{
-        contract::{Action, ActionError, Operation, Route},
+        contract::{Action, ActionError, NO_FOCUS_SAFE_WAY, Operation, Route},
         gesture::{Gesture, GestureWords, MenuSource},
     },
     commands::{
@@ -1124,6 +1124,7 @@ fn action_result(
             _ => format!("Skipped \"{shown_name}\".{NOTHING_RUN}"),
         },
         StepOutcome::Shown => format!("Here is \"{shown_name}\"."),
+        StepOutcome::ActionFailed(ActionError::NoFocusSafeWay) => NO_FOCUS_SAFE_WAY.to_string(),
         StepOutcome::ActionFailed(_) => format!("Could not act on \"{shown_name}\"."),
         StepOutcome::UnreadWindow => {
             "Howl could not read this window yet, so it did nothing. Try again.".to_string()
@@ -2612,5 +2613,46 @@ mod tests {
             calculator,
             "click 7, then click +, then click 3, then click ="
         ));
+    }
+    #[test]
+    fn a_refused_background_typing_says_it_would_take_the_screen() {
+        struct Refusing;
+
+        impl ActionExecutor for Refusing {
+            fn execute(&mut self, _: &Action, _: Route) -> Result<Receipt, ActionError> {
+                Err(ActionError::NoFocusSafeWay)
+            }
+        }
+
+        let snapshot = form();
+        let mut reader = PlacedUi(FixtureUi::new(snapshot.clone(), []));
+        let mut events = FixtureUi::new(snapshot.clone(), []);
+        let mut actions = Refusing;
+        let mut watcher = Watcher {
+            log: Log::default(),
+            allow: usize::MAX,
+        };
+        let result = execute_command_in_window(
+            &mut SplitScope {
+                reader: &mut reader,
+                events: &mut events,
+                actions: &mut actions,
+            },
+            &mut watcher,
+            "append \"draft\" to Notes",
+            false,
+            None,
+            None,
+            None,
+            Duration::from_millis(200),
+        );
+        assert_eq!(
+            result.outcome,
+            StepOutcome::ActionFailed(ActionError::NoFocusSafeWay)
+        );
+        assert_eq!(
+            result.message,
+            "Howl can't type here without taking over your screen."
+        );
     }
 }

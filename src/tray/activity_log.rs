@@ -3566,4 +3566,25 @@ mod tests {
             "rename report-1.txt to report-2.txt"
         );
     }
+    #[test]
+    fn a_refused_background_typing_never_logs_the_text() {
+        let secret = "SECRET-7731";
+        let refused = report(
+            StepOutcome::ActionFailed(howlpc::actions::contract::ActionError::NoFocusSafeWay),
+            Role::Edit,
+            "Notes",
+            Operation::SetValue(secret.into()),
+            false,
+        );
+        let mut typed = Typed::default();
+        typed.note(refused.operation.as_ref());
+        let line = Entry::step_after(&format!("type {secret} into Notes"), &refused, &typed).line();
+        assert!(!line.contains(secret), "{line}");
+        // The line is the refused step's, with the text counted but not written.
+        assert!(
+            line.contains("type 11 characters (text not logged)"),
+            "{line}"
+        );
+        assert!(line.contains("result: could not act"), "{line}");
+    }
 }

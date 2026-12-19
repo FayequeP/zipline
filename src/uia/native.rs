@@ -484,6 +484,11 @@ impl NativeUi {
         unsafe {
             automation2.SetConnectionTimeout(500)?;
             automation2.SetTransactionTimeout(500)?;
+            // UI Automation pattern methods, Invoke and ValuePattern.SetValue among
+            // them, set the focus by default. Only Howl's foreground calls may take
+            // it, so the session starts with it off and those calls turn it on for
+            // their length (see `ForegroundFocus`).
+            automation2.SetAutoSetFocus(false)?;
         }
         let root = unsafe { automation.ElementFromHandle(window)? };
         let index = EventIndex::default();
@@ -529,6 +534,29 @@ impl NativeUi {
             },
             NativeExecutor::new(shared),
         ))
+    }
+}
+
+/// UI Automation's automatic focus for pattern methods: on for one foreground
+/// call and off again when it ends, error or not.
+pub(crate) struct ForegroundFocus {
+    automation: IUIAutomation2,
+}
+
+impl Session {
+    /// Turns focus-following on for a foreground call and returns the guard that
+    /// turns it back off; `None` when UI Automation cannot be told, which leaves
+    /// the call as a background one, with no panic.
+    pub(crate) fn foreground_focus(&self) -> Option<ForegroundFocus> {
+        let automation = self.automation.cast::<IUIAutomation2>().ok()?;
+        unsafe { automation.SetAutoSetFocus(true) }.ok()?;
+        Some(ForegroundFocus { automation })
+    }
+}
+
+impl Drop for ForegroundFocus {
+    fn drop(&mut self) {
+        let _ = unsafe { self.automation.SetAutoSetFocus(false) };
     }
 }
 

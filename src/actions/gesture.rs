@@ -319,6 +319,8 @@ impl From<ActionError> for GestureError {
         match error {
             ActionError::StaleTarget => Self::StaleTarget,
             ActionError::Unavailable => Self::Unavailable,
+            // Nothing was sent, and a gesture never types.
+            ActionError::NoFocusSafeWay => Self::Unavailable,
             ActionError::Interrupted => Self::Interrupted,
         }
     }
@@ -396,6 +398,15 @@ pub trait GestureExecutor {
     /// When not, only UI Automation patterns are used, and a gesture that needs input
     /// (a drag, a click with no pattern) fails as `Unavailable`.
     fn allow_foreground(&mut self, _allowed: bool) {}
+
+    /// Focus-following on for a gesture that may take the foreground, off again when
+    /// the guard drops; `None` when the executor has no UI Automation to tell.
+    // The guard is crate-internal: the trait is only implemented inside this crate.
+    #[cfg(windows)]
+    #[allow(private_interfaces)]
+    fn foreground_focus(&mut self) -> Option<crate::uia::native::ForegroundFocus> {
+        None
+    }
 
     /// The element UI Automation finds at a screen point (physical pixels) of this
     /// window, read now; `None` when there is none or it cannot be read.

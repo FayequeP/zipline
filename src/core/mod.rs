@@ -655,6 +655,14 @@ impl InstructionLoop<'_> {
             return report;
         };
         executor.allow_foreground(foreground);
+        // A gesture that may take the foreground keeps UI Automation's focus
+        // following on, as main had it, and gives it back when it ends.
+        #[cfg(windows)]
+        let _foreground_focus = if foreground {
+            executor.foreground_focus()
+        } else {
+            None
+        };
         let (result, skipped) = {
             let mut side = GestureSide {
                 operator: &mut **operator,

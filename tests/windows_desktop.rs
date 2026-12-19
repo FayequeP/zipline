@@ -1201,6 +1201,94 @@ fn paste_from_a_menu_is_refused_into_a_wpf_password_box_behind_another_window() 
     drop(process);
 }
 
+const WPF_BINDING_FIXTURE: &str = r#"
+Add-Type -AssemblyName PresentationFramework
+[xml]$xaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Howl WPF binding fixture" Width="420" Height="240"
+        WindowStartupLocation="CenterScreen">
+  <StackPanel>
+    <TextBox Name="Name" AutomationProperties.Name="Name box" Margin="10" Height="30"
+             Text="{Binding Text, ElementName=Mirror, UpdateSourceTrigger=LostFocus}"/>
+    <TextBox Name="Mirror" Text="old" Margin="10" Height="30"/>
+    <Button Name="Save" Content="Save" Margin="10" Height="30"/>
+  </StackPanel>
+</Window>
+'@
+$window = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $xaml))
+$mirror = $window.FindName('Mirror')
+$window.FindName('Save').Add_Click({
+    [System.IO.File]::WriteAllText($env:HOWL_SAVED, 'saved:' + $mirror.Text)
+})
+$window.Add_ContentRendered({ [void]$window.Activate(); [void]$mirror.Focus() })
+[void]$window.ShowDialog()
+"#;
+
+/// A WPF TextBox.Text binding commits on LostFocus by default. Before, UI Automation
+/// focused the box on SetValue and the button on Invoke, so "type, then click Save"
+/// committed. With that focus gone, the old value may be saved instead.
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn typing_then_invoking_save_commits_a_lost_focus_binding() {
+    let workspace = Workspace::new();
+    let saved = workspace.0.join("saved.txt");
+    let process = Launched(
+        Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-STA",
+                "-Command",
+                WPF_BINDING_FIXTURE,
+            ])
+            .env("HOWL_SAVED", &saved)
+            .spawn()
+            .expect("launch the WPF binding fixture"),
+    );
+    let pid = process.0.id();
+    let (mut reader, _events, mut executor) =
+        until("the WPF fixture window", || NativeUi::for_process(pid).ok());
+    // Both references come from one snapshot: a new snapshot invalidates the old ones.
+    let (name, save) = until("the WPF fixture's controls", || {
+        let elements = reader.snapshot().elements;
+        let find = |name: &str, role: Role| {
+            elements
+                .iter()
+                .find(|element| element.name == name && element.role == role)
+                .map(|element| element.reference)
+        };
+        Some((find("Name box", Role::Edit)?, find("Save", Role::Button)?))
+    });
+
+    executor
+        .execute(
+            &Action {
+                target: name,
+                operation: Operation::SetValue("Ada".into()),
+            },
+            Route::ForegroundAllowed,
+        )
+        .expect("the WPF box takes the text");
+    executor
+        .execute(
+            &Action {
+                target: save,
+                operation: Operation::Invoke,
+            },
+            Route::ForegroundAllowed,
+        )
+        .expect("the WPF button is invoked");
+
+    let written = until("Save writes the bound value", || {
+        fs::read_to_string(&saved).ok()
+    });
+    assert_eq!(
+        written, "saved:Ada",
+        "typing then Save commits the lost-focus binding"
+    );
+}
+
 #[test]
 #[ignore = "requires an interactive Windows desktop"]
 fn keys_that_type_into_a_focused_password_field_are_refused() {

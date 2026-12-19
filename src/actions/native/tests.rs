@@ -1,8 +1,8 @@
 use super::*;
 use crate::{
     uia::{
-        NativeUi,
-        contract::{Role, UiEvents, UiReader},
+        NativeUi, NativeUiEvents,
+        contract::{Bounds, ElementRef, Role, UiEvents, UiReader},
     },
     verification::{
         EventVerifier,
@@ -20,8 +20,8 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM},
-        System::LibraryLoader::GetModuleHandleW,
+        Foundation::{HINSTANCE, LPARAM, LRESULT, RECT, WPARAM},
+        System::LibraryLoader::{GetModuleHandleW, LoadLibraryW},
         UI::Controls::{BST_CHECKED, BST_UNCHECKED},
     },
     core::{HSTRING, w},
@@ -29,14 +29,26 @@ use windows::{
 
 /// The fixture's window procedure: a button click really reached the window, as a
 /// pointer click would, so its title reports it.
+/// How many focus notifications the fixture's controls have sent. Drive mode must
+/// focus its target; a background action must not.
+static FOCUS_TAKEN: AtomicUsize = AtomicUsize::new(0);
+
 unsafe extern "system" fn target_proc(
     window: HWND,
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if message == WM_COMMAND && (wparam.0 >> 16) as u32 == BN_CLICKED {
-        let _ = unsafe { SetWindowTextW(window, w!("clicked")) };
+    if message == WM_COMMAND {
+        match (wparam.0 >> 16) as u32 {
+            BN_CLICKED => {
+                let _ = unsafe { SetWindowTextW(window, w!("clicked")) };
+            }
+            EN_SETFOCUS => {
+                FOCUS_TAKEN.fetch_add(1, Ordering::SeqCst);
+            }
+            _ => {}
+        }
     }
     if message == WM_APP + 2 {
         let window = HWND(lparam.0 as _);
@@ -67,6 +79,7 @@ struct Desktop {
     check: HWND,
     status: HWND,
     multi: HWND,
+    rich: HWND,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -92,7 +105,7 @@ impl Desktop {
                         x,
                         100,
                         300,
-                        160,
+                        320,
                         None,
                         None,
                         None,
@@ -167,8 +180,30 @@ impl Desktop {
                 )
             }
             .expect("create the multiline editor");
+            unsafe { LoadLibraryW(w!("Msftedit.dll")) }.expect("the rich edit library");
+            let rich = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("RICHEDIT50W"),
+                    w!(""),
+                    WS_CHILD
+                        | WS_VISIBLE
+                        | WS_BORDER
+                        | WS_TABSTOP
+                        | WINDOW_STYLE(ES_MULTILINE as u32),
+                    20,
+                    190,
+                    240,
+                    40,
+                    Some(target),
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .expect("create the rich edit");
             tx.send(
-                [previous, target, editor, button, check, status, multi]
+                [previous, target, editor, button, check, status, multi, rich]
                     .map(|window| window.0 as usize),
             )
             .unwrap();
@@ -198,7 +233,7 @@ impl Desktop {
                 let _ = DestroyWindow(previous);
             }
         });
-        let [previous, target, editor, button, check, status, multi] = rx
+        let [previous, target, editor, button, check, status, multi, rich] = rx
             .recv_timeout(Duration::from_secs(5))
             .expect("start desktop fixtures");
         Self {
@@ -209,6 +244,7 @@ impl Desktop {
             check: HWND(check as _),
             status: HWND(status as _),
             multi: HWND(multi as _),
+            rich: HWND(rich as _),
             thread: Some(thread),
         }
     }
@@ -1170,7 +1206,7 @@ fn send_input_requires_a_live_lease_and_produces_native_evidence() {
     events.discard_pending();
     assert_eq!(
         executor.execute_with(&action, Route::BackgroundOnly, |_, _| Ok(false)),
-        Err(ActionError::Unavailable)
+        Err(ActionError::NoFocusSafeWay)
     );
     expect_foreground(desktop.previous);
     assert_eq!(
@@ -1231,4 +1267,526 @@ fn a_failed_pattern_call_may_have_acted_and_a_failed_check_sent_nothing() {
     let timed_out = || Error::from_hresult(windows::Win32::Foundation::E_FAIL);
     assert_eq!(dispatch_failed(timed_out()), ActionError::Interrupted);
     assert_eq!(action_error(timed_out()), ActionError::Unavailable);
+}
+
+/// The typing variants of ZIPL-223, run against the fixture's classic controls: a
+/// single-line edit, a multi-line edit, a rich edit, and a text box in a second
+/// process. Each test runs every variant.
+mod window_message_typing {
+    use super::*;
+
+    const SECOND_PROCESS: &str = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$form = New-Object Windows.Forms.Form
+$form.Text = 'Howl second process target'
+$box = New-Object Windows.Forms.TextBox
+$box.AccessibleName = 'Howl second process editor'
+$box.Dock = 'Top'
+$button = New-Object Windows.Forms.Button
+$button.Text = 'Keep focus'
+$button.Dock = 'Bottom'
+$form.Controls.Add($box)
+$form.Controls.Add($button)
+$form.Add_Shown({ $button.Focus() })
+[Windows.Forms.Application]::Run($form)
+"#;
+
+    /// The fixture's first window is in front when it is made; keep it there, as
+    /// [`window_messages_never_take_the_foreground`] does, and return it.
+    fn front(desktop: &Desktop) -> HWND {
+        let start = Instant::now();
+        while unsafe { GetForegroundWindow() } != desktop.previous
+            && start.elapsed() < Duration::from_secs(2)
+        {
+            unsafe { PostMessageW(Some(desktop.previous), WM_APP + 1, WPARAM(0), LPARAM(0)) }
+                .unwrap();
+            thread::sleep(Duration::from_millis(100));
+        }
+        expect_foreground(desktop.previous);
+        unsafe { GetForegroundWindow() }
+    }
+
+    /// `handle`'s element in a fresh snapshot, found by its on-screen rectangle: the
+    /// fixture's controls have no names of their own, and roles repeat.
+    fn element_at(reader: &mut NativeUi, handle: HWND) -> ElementRef {
+        let mut rect = RECT::default();
+        unsafe { GetWindowRect(handle, &mut rect) }.expect("a window rect");
+        let wanted = Bounds {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+        };
+        reader
+            .snapshot()
+            .elements
+            .into_iter()
+            .find(|element| reader.bounds(element.reference) == Some(wanted))
+            .unwrap_or_else(|| panic!("the control at {wanted:?} is in the tree"))
+            .reference
+    }
+
+    /// `name`'s element in a fresh snapshot.
+    fn named_element(reader: &mut NativeUi, name: &str) -> ElementRef {
+        reader
+            .snapshot()
+            .elements
+            .into_iter()
+            .find(|element| element.name == name && element.role == Role::Edit)
+            .unwrap_or_else(|| panic!("\"{name}\" is in the tree"))
+            .reference
+    }
+
+    fn type_into(
+        executor: &mut NativeExecutor,
+        target: ElementRef,
+        text: &str,
+    ) -> Result<(), ActionError> {
+        executor
+            .execute(
+                &Action {
+                    target,
+                    operation: Operation::SetValue(text.into()),
+                },
+                Route::BackgroundOnly,
+            )
+            .map(|_| ())
+    }
+
+    /// A WinForms form with a text box and a button, in a process of its own. The
+    /// button takes the focus when it shows, so typing into the box would show if it
+    /// moved.
+    struct SecondProcess(Child);
+
+    impl Drop for SecondProcess {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn second_process() -> SecondProcess {
+        SecondProcess(
+            Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-STA",
+                    "-Command",
+                    SECOND_PROCESS,
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("launch a second process fixture"),
+        )
+    }
+
+    /// Attach to [`second_process`]'s form: its session and the form's window.
+    fn second_process_ui(
+        process: &SecondProcess,
+    ) -> (NativeUi, NativeUiEvents, NativeExecutor, HWND) {
+        let pid = process.0.id();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let (reader, events, executor) = loop {
+            match NativeUi::for_process(pid) {
+                Ok(adapters) => break adapters,
+                Err(error) if Instant::now() >= deadline => {
+                    panic!("the second process window is unavailable: {error}")
+                }
+                Err(_) => thread::sleep(Duration::from_millis(100)),
+            }
+        };
+        loop {
+            match unsafe { FindWindowW(None, w!("Howl second process target")) } {
+                Ok(form) => return (reader, events, executor, form),
+                Err(error) if Instant::now() >= deadline => {
+                    panic!("the second process form is unavailable: {error}")
+                }
+                Err(_) => thread::sleep(Duration::from_millis(100)),
+            }
+        }
+    }
+
+    /// The control with the keyboard focus on `thread`, as that thread's `GetFocus`
+    /// would see it (`GetFocus` only answers for the calling thread's queue).
+    fn focus_in(thread: u32) -> HWND {
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe { GetGUIThreadInfo(thread, &mut info) }.expect("the thread's gui info");
+        info.hwndFocus
+    }
+
+    #[test]
+    #[ignore = "checks desktop focus; run by windows-tasks"]
+    fn background_typing_into_a_classic_edit_keeps_the_foreground_window() {
+        let _session = one_session();
+        let desktop = Desktop::open();
+        let front = front(&desktop);
+        {
+            let (mut reader, _events, mut executor) = NativeUi::for_window(desktop.target).unwrap();
+            for (label, handle) in [
+                ("single line", desktop.editor),
+                ("multi line", desktop.multi),
+                ("rich edit", desktop.rich),
+            ] {
+                let target = element_at(&mut reader, handle);
+                let result = type_into(&mut executor, target, &format!("{label} text"));
+                assert_eq!(
+                    unsafe { GetForegroundWindow() },
+                    front,
+                    "{label} typed: {result:?}"
+                );
+            }
+        }
+        let second = second_process();
+        let (mut reader, _events, mut executor, form) = second_process_ui(&second);
+        let target = named_element(&mut reader, "Howl second process editor");
+        let before = unsafe { GetForegroundWindow() };
+        let result = type_into(&mut executor, target, "second process text");
+        assert_eq!(
+            unsafe { GetForegroundWindow() },
+            before,
+            "second process typed: {result:?}; its form was in front: {}",
+            before == form
+        );
+    }
+
+    #[test]
+    #[ignore = "checks desktop focus; run by windows-tasks"]
+    fn background_typing_into_a_classic_edit_keeps_the_focused_control() {
+        let _session = one_session();
+        let desktop = Desktop::open();
+        front(&desktop);
+        focus_fixture(&desktop, desktop.button);
+        {
+            let (mut reader, _events, mut executor) = NativeUi::for_window(desktop.target).unwrap();
+            for (label, handle) in [
+                ("single line", desktop.editor),
+                ("multi line", desktop.multi),
+                ("rich edit", desktop.rich),
+            ] {
+                let target = element_at(&mut reader, handle);
+                let before = focus_of(desktop.target);
+                assert_eq!(before, desktop.button, "the button holds the focus");
+                let result = type_into(&mut executor, target, &format!("{label} text"));
+                assert_eq!(
+                    focus_of(desktop.target),
+                    before,
+                    "{label} typed: {result:?}"
+                );
+            }
+        }
+        let second = second_process();
+        let (mut reader, _events, mut executor, form) = second_process_ui(&second);
+        let target = named_element(&mut reader, "Howl second process editor");
+        let thread = unsafe { GetWindowThreadProcessId(form, None) };
+        let before = focus_in(thread);
+        assert_ne!(
+            before,
+            HWND::default(),
+            "the second process has a focused control"
+        );
+        let result = type_into(&mut executor, target, "second process text");
+        assert_eq!(focus_in(thread), before, "second process typed: {result:?}");
+    }
+
+    #[test]
+    #[ignore = "checks desktop focus; run by windows-tasks"]
+    fn the_typed_text_arrives_unchanged() {
+        let _session = one_session();
+        let desktop = Desktop::open();
+        front(&desktop);
+        {
+            let (mut reader, _events, mut executor) = NativeUi::for_window(desktop.target).unwrap();
+            for (label, handle, text) in [
+                ("single line", desktop.editor, "Howl typed Ω, 42!?"),
+                ("multi line", desktop.multi, "first line\r\nsecond line"),
+                ("rich edit", desktop.rich, "rich Ω text"),
+            ] {
+                let target = element_at(&mut reader, handle);
+                type_into(&mut executor, target, text).expect(label);
+                assert_eq!(control_text(handle), text, "{label}");
+            }
+        }
+        let second = second_process();
+        let (mut reader, _events, mut executor, _form) = second_process_ui(&second);
+        let target = named_element(&mut reader, "Howl second process editor");
+        type_into(&mut executor, target, "second Ω process").expect("second process");
+        let target = named_element(&mut reader, "Howl second process editor");
+        assert_eq!(reader.value(target).as_deref(), Some("second Ω process"));
+    }
+
+    #[test]
+    #[ignore = "checks desktop focus; run by windows-tasks"]
+    fn background_typing_with_no_focus_safe_way_is_refused() {
+        let _session = one_session();
+        let desktop = Desktop::open();
+        front(&desktop);
+        let (mut reader, _events, mut executor) = NativeUi::for_window(desktop.target).unwrap();
+        let target = element_at(&mut reader, desktop.status);
+        assert_eq!(
+            type_into(&mut executor, target, "no way"),
+            Err(ActionError::NoFocusSafeWay)
+        );
+        assert_eq!(control_text(desktop.status), "Status");
+    }
+
+    #[test]
+    #[ignore = "checks desktop focus; run by windows-tasks"]
+    fn background_append_keeps_the_focus_and_adds_the_text() {
+        let _session = one_session();
+        let desktop = Desktop::open();
+        front(&desktop);
+        focus_fixture(&desktop, desktop.button);
+        let (mut reader, _events, mut executor) = NativeUi::for_window(desktop.target).unwrap();
+        let before = focus_of(desktop.target);
+        for (operation, expected) in [
+            (Operation::Append("one".into()), "one"),
+            (Operation::AppendSpoken("two".into()), "one two"),
+        ] {
+            let target = element_at(&mut reader, desktop.editor);
+            executor
+                .execute(&Action { target, operation }, Route::BackgroundOnly)
+                .expect("the edit is appended to in the background");
+            assert_eq!(control_text(desktop.editor), expected);
+            assert_eq!(focus_of(desktop.target), before, "after {expected}");
+        }
+    }
+
+    #[test]
+    #[ignore = "checks desktop focus; run by windows-tasks"]
+    fn drive_mode_typing_still_focuses_its_target() {
+        let _session = one_session();
+        let desktop = Desktop::open();
+        front(&desktop);
+        let (mut reader, _events, mut executor) = NativeUi::for_window(desktop.target).unwrap();
+        let target = element_at(&mut reader, desktop.editor);
+        let before = FOCUS_TAKEN.load(Ordering::SeqCst);
+        executor
+            .execute(
+                &Action {
+                    target,
+                    operation: Operation::SetValue("driven in".into()),
+                },
+                Route::Drive,
+            )
+            .expect("Drive types into its target");
+        assert!(
+            FOCUS_TAKEN.load(Ordering::SeqCst) > before,
+            "Drive mode still focuses its target"
+        );
+        assert_eq!(control_text(desktop.editor), "driven in");
+    }
+
+    /// A WPF form whose TextBox.Text binding commits on LostFocus, with a Save
+    /// button that writes the bound value: the tray's focus behaviour is visible in
+    /// the file it saves.
+    const WPF_BINDING: &str = r#"
+Add-Type -AssemblyName PresentationFramework
+[xml]$xaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Howl WPF leak fixture" Width="420" Height="240"
+        WindowStartupLocation="CenterScreen">
+  <StackPanel>
+    <TextBox Name="Name" AutomationProperties.Name="Name box" Margin="10" Height="30"
+             Text="{Binding Text, ElementName=Mirror, UpdateSourceTrigger=LostFocus}"/>
+    <TextBox Name="Mirror" Text="old" Margin="10" Height="30"/>
+    <TextBox Name="Park" AutomationProperties.Name="Park box" Margin="10" Height="30"/>
+    <Button Name="Save" Content="Save" Margin="10" Height="30"/>
+  </StackPanel>
+</Window>
+'@
+$window = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $xaml))
+$mirror = $window.FindName('Mirror')
+$window.FindName('Save').Add_Click({
+    [System.IO.File]::WriteAllText($env:HOWL_SAVED, 'saved:' + $mirror.Text)
+})
+$window.Add_ContentRendered({ [void]$window.Activate(); [void]$mirror.Focus() })
+[void]$window.ShowDialog()
+"#;
+
+    /// Attach to the WPF fixture, retrying while its window is made.
+    fn wpf_ui(process: &SecondProcess) -> (NativeUi, NativeUiEvents, NativeExecutor) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            match NativeUi::for_process(process.0.id()) {
+                Ok(adapters) => return adapters,
+                Err(error) if Instant::now() >= deadline => {
+                    panic!("the WPF fixture window is unavailable: {error}")
+                }
+                Err(_) => thread::sleep(Duration::from_millis(100)),
+            }
+        }
+    }
+
+    /// The WPF fixture's Name box, park box and Save button, all from one snapshot:
+    /// a new snapshot invalidates the old references.
+    fn wpf_controls(reader: &mut NativeUi) -> (ElementRef, ElementRef, ElementRef) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let elements = reader.snapshot().elements;
+            let find = |name: &str, role: Role| {
+                elements
+                    .iter()
+                    .find(|element| element.name == name && element.role == role)
+                    .map(|element| element.reference)
+            };
+            if let (Some(name), Some(park), Some(save)) = (
+                find("Name box", Role::Edit),
+                find("Park box", Role::Edit),
+                find("Save", Role::Button),
+            ) {
+                return (name, park, save);
+            }
+            if Instant::now() >= deadline {
+                panic!("the WPF fixture's controls are in the tree");
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// The name of the control UI Automation says has the focus.
+    fn focused_name(session: &Session) -> Option<String> {
+        let focused = unsafe { session.automation.GetFocusedElement() }.ok()?;
+        Some(unsafe { focused.CurrentName() }.ok()?.to_string())
+    }
+
+    /// Waits for Save to write `expected`.
+    #[track_caller]
+    fn saved_text(saved: &std::path::Path, expected: &str) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let text = std::fs::read_to_string(saved).unwrap_or_default();
+            if text == expected {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Save wrote {text:?}, expected {expected:?}"
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// A tray call turns focus-following on and a background call must not see it,
+    /// and the next tray call must see it again: neither route leaks its setting
+    /// into the other.
+    #[test]
+    #[ignore = "checks desktop focus; run by windows-tasks"]
+    fn background_and_tray_calls_do_not_leak_focus_settings_into_each_other() {
+        let _session = one_session();
+        let saved = std::env::temp_dir().join(format!("howl-wpf-leak-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&saved);
+        let process = SecondProcess(
+            Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-STA",
+                    "-Command",
+                    WPF_BINDING,
+                ])
+                .env("HOWL_SAVED", &saved)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("launch the WPF binding fixture"),
+        );
+
+        let (mut reader, _events, mut executor) = wpf_ui(&process);
+
+        // A tray call keeps focus-following on, as on main, so the binding commits.
+        {
+            let (name, _park, save) = wpf_controls(&mut reader);
+            executor
+                .execute(
+                    &Action {
+                        target: name,
+                        operation: Operation::SetValue("Ada".into()),
+                    },
+                    Route::ForegroundAllowed,
+                )
+                .expect("the tray types into the WPF box");
+            executor
+                .execute(
+                    &Action {
+                        target: save,
+                        operation: Operation::Invoke,
+                    },
+                    Route::ForegroundAllowed,
+                )
+                .expect("the tray clicks Save");
+        }
+        saved_text(&saved, "saved:Ada");
+
+        // A background-only call in the same session must not see that setting on:
+        // it may move neither the focused control nor the foreground window.
+        {
+            let (name, _park, _save) = wpf_controls(&mut reader);
+            let focused = focused_name(&executor.session);
+            let foreground = unsafe { GetForegroundWindow() };
+            executor
+                .execute(
+                    &Action {
+                        target: name,
+                        operation: Operation::SetValue("background".into()),
+                    },
+                    Route::BackgroundOnly,
+                )
+                .expect("the WPF box takes background text");
+            assert_eq!(
+                focused_name(&executor.session),
+                focused,
+                "the background type kept the focused control"
+            );
+            assert_eq!(
+                unsafe { GetForegroundWindow() },
+                foreground,
+                "the background type kept the foreground window"
+            );
+        }
+
+        // And the tray again: the background call must leave the setting off.
+        {
+            let (name, park, save) = wpf_controls(&mut reader);
+            executor
+                .execute(
+                    &Action {
+                        target: name,
+                        operation: Operation::SetValue("Ada2".into()),
+                    },
+                    Route::ForegroundAllowed,
+                )
+                .expect("the tray types into the WPF box again");
+            assert_eq!(
+                focused_name(&executor.session).as_deref(),
+                Some("Name box"),
+                "the tray call after a background one focused the box"
+            );
+            executor
+                .execute(
+                    &Action {
+                        target: park,
+                        operation: Operation::SetValue("park".into()),
+                    },
+                    Route::ForegroundAllowed,
+                )
+                .expect("the tray moves the focus off the bound box");
+            executor
+                .execute(
+                    &Action {
+                        target: save,
+                        operation: Operation::Invoke,
+                    },
+                    Route::ForegroundAllowed,
+                )
+                .expect("the tray clicks Save again");
+        }
+        saved_text(&saved, "saved:Ada2");
+        let _ = std::fs::remove_file(&saved);
+    }
 }

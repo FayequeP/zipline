@@ -19,7 +19,7 @@ use crate::{
     safety::windows::is_password_field,
     uia::{
         contract::{Bounds, ElementRef, Role, Snapshot},
-        native::{Observation, current_runtime_id},
+        native::{ForegroundFocus, Observation, current_runtime_id},
     },
 };
 use std::{
@@ -871,6 +871,11 @@ impl GestureExecutor for NativeExecutor {
 
     fn allow_foreground(&mut self, allowed: bool) {
         self.gesture_foreground = allowed;
+    }
+
+    #[allow(private_interfaces)]
+    fn foreground_focus(&mut self) -> Option<ForegroundFocus> {
+        self.session.foreground_focus()
     }
 }
 
